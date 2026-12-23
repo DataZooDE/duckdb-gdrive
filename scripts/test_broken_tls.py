@@ -250,6 +250,8 @@ def run_case(tools, name, kind, secret, statements, expect, env_extra=None, reac
             time.sleep(interrupt_after)
             nonlocal started
             started = time.monotonic()
+            if callable(kind):
+                kind.interrupted = True
             p.send_signal(signal.SIGINT)
         threading.Thread(target=interrupt, daemon=True).start()
     try:
@@ -346,6 +348,122 @@ def writes(tools, token):
     check(f"{name}: the session is cancelled", count(peer, "DELETE") == 1, str(peer.requests)[-600:])
 
 
+def cleanup(tools, token):
+    """DuckDB 1.5 removes the files of an interrupted COPY while the query is still marked as interrupted. (2.0 leaves
+    remote files alone.)"""
+    if not subprocess.run([tools[0], "--version"], capture_output=True, text=True).stdout.startswith("v1."):
+        return
+    folder = {"id": "invented0folder000000000000000000", "name": "d", "mimeType": "application/vnd.google-apps.folder"}
+    lead = until(lambda *_: False)
+
+    def follow(line, headers):
+        method, target = line.split(" ")[:2]
+        if method == "POST" and target.startswith("/drive/v3/files?"):
+            follow.made = True
+            return "200 OK", {}, folder
+        if target.startswith("/drive/v3/files?"):
+            if "name%3D%27d%27" in target.replace("'", "%27"):
+                return "200 OK", {}, {"files": [folder] if follow.made else []}
+            return "200 OK", {}, {"files": [{"id": ID, "name": "x", "mimeType": "text/csv", "size": "1"}]
+                                  if follow.interrupted else []}
+        if "uploadType=multipart" in target or method == "PATCH":
+            return "200 OK", {}, {"id": ID, "name": "x", "mimeType": "text/csv", "size": "1"}
+        return lead(line, headers)
+    follow.made = follow.interrupted = False
+    name = "Ctrl-C after some files of a COPY are written"
+    peer, _ = run_case(tools, name, follow, token,
+                       ["SET threads = 1;", "COPY (SELECT repeat('x', 1000) FROM range(3000000)) TO 'gdrive://d' "
+                        "(FORMAT csv, FILE_SIZE_BYTES '2MB');"], [], interrupt_after=1)
+    written = sum("uploadType=multipart" in line for line in peer.requests)
+    trashed = sum(line.startswith("PATCH") for line in peer.requests)
+    check(f"{name}: they are removed", written > 1 and trashed >= written - 1, f"{written} written, {trashed} trashed")
+
+
+def ends_at_once(tools, token, files, account, adc):
+    """What must not wait for, or not even reach, a server that says nothing."""
+    read = "SELECT * FROM read_text('gdrive://id:abc');"
+    silent = until(lambda *_: True, "silent")
+    name = "Ctrl-C while the answer is awaited"
+    _, took = run_case(tools, name, silent, token, [read], [], interrupt_after=0.5)
+    check(f"{name}: at once", took < 3, f"{took:.1f} s")
+    name = "Ctrl-C while a token is awaited"
+    _, took = run_case(tools, name, silent, account, [read], [], interrupt_after=0.5)
+    check(f"{name}: at once", took < 3, f"{took:.1f} s")
+
+    # the token cannot be sent, so there is no answer to wait for
+    name = "a token pasted with its line end"
+    peer, took = run_case(tools, name, silent, token.replace("'invented'", "'invented\n'"), [read],
+                          ["Invalid Input Error", "line break"], reached=None)
+    check(f"{name}: at once", took < 3 and not peer.requests, f"{took:.1f} s, {peer.requests}")
+
+    # not a broken connection but one that must not be used: trying again cannot help
+    name = "a certificate that nobody trusts"
+    _, took = run_case(tools, name, silent, token, [read], ["the certificate of www.googleapis.com is not trusted"],
+                       {"SSL_CERT_FILE": "/etc/ssl/certs/ca-certificates.crt"})
+    check(f"{name}: one try", took < 3, f"{took:.1f} s")
+
+
+def external_access(tools, token, account):
+    """enable_external_access = false: DuckDB's own rule, before anything is sent."""
+    off = "SET enable_external_access = false;"
+    for call in ["search_gdrive('x')", "gdrive_drives()", "read_gdrive_files('gdrive://a/*')",
+                 "gdrive_permissions('gdrive://a')", "gdrive_versions('gdrive://a')", "gdrive_changes('gdrive://a')",
+                 "read_sheet_range('gdrive://id:abc', 'Tab!A1:B2')", "read_text('gdrive://id:abc')"]:
+        run_case(tools, f"no external access: {call}", "reset", account, [off, f"SELECT * FROM {call};"],
+                 ["Permission Error", "enable_external_access" if call.startswith(("search", "gdrive_drives")) else
+                  "disabled by configuration"], reached=False)
+    run_case(tools, "no external access: COPY to a Sheet", "reset", account,
+             [off, "COPY (SELECT 1 a) TO 'gdrive://id:abc' (FORMAT sheet_range, RANGE 'Tab!A1');"],
+             ["Permission Error"], reached=False)
+    allowed = "SET allowed_directories = ['gdrive://a/'];"
+    for call in ["read_text('gdrive://a/x.txt')", "read_sheet_range('gdrive://a/x', 'Tab!A1:B2')",
+                 "gdrive_versions('gdrive://a/x')"]:
+        run_case(tools, f"an allowed directory: {call}", "reset", account, [allowed, off, f"SELECT * FROM {call};"], [])
+    run_case(tools, "beside the allowed directory", "reset", account,
+             [allowed, off, "SELECT * FROM gdrive_versions('gdrive://b/x');"], ["Permission Error"], reached=False)
+
+
+
+def sign_in(tools):
+    """PROVIDER authorization_code with a made-up browser that agrees at once. The refresh token must reach the secret:
+    the second statement asks for no second consent."""
+    cli, ext, files, tmp = tools
+    folder = os.path.join(tmp, "browser")
+    os.mkdir(folder)
+    with open(os.path.join(folder, "xdg-open"), "w") as f:
+        f.write(f"""#!{sys.executable}
+import os, sys, urllib.parse, urllib.request
+query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(sys.argv[1]).query))
+with open({os.path.join(tmp, 'asked')!r}, "a") as f:
+    f.write(sys.argv[1] + "\\n")
+if os.fork():  # like the real one, it returns while the browser runs
+    sys.exit(0)
+back = urllib.parse.urlsplit(query["redirect_uri"])
+address = f"http://127.0.0.1:{{back.port}}/?" + urllib.parse.urlencode({{"code": "invented", "state": query["state"]}})
+urllib.request.urlopen(urllib.request.Request(address, headers={{"Host": back.netloc}})).read()
+""")
+    os.chmod(os.path.join(folder, "xdg-open"), 0o755)
+
+    def answer(line, _):
+        if line.startswith("POST /token"):
+            return "200 OK", {}, {"access_token": "invented", "refresh_token": "invented", "expires_in": 3600,
+                                  "token_type": "Bearer"}
+        return "404 Not Found", {}, {"error": {"code": 404, "errors": [{"reason": "notFound"}]}}
+    with socket.create_server(("127.0.0.1", 0)) as free:
+        port = free.getsockname()[1]
+    read = "SELECT * FROM read_text('gdrive://id:abc');"
+    name = "sign-in in the browser"
+    secret = f", PROVIDER authorization_code, CLIENT_ID 'invented', CLIENT_SECRET 'invented', REDIRECT_PORT '{port}'"
+    peer, _ = run_case(tools, name, answer, secret, [read, read], [],
+                       {"PATH": folder, "DISPLAY": ":invented", "SSH_CONNECTION": ""})
+    with open(os.path.join(tmp, "asked")) as f:
+        asked = f.read().splitlines()
+    check(f"{name}: one consent", len(asked) == 1, str(asked))
+    check(f"{name}: PKCE and offline access", all(p in asked[0] for p in (
+        "code_challenge_method=S256", "access_type=offline", "prompt=consent")), asked[0])
+    check(f"{name}: one token request", sum("POST /token" in r for r in peer.requests) == 1, str(peer.requests))
+
+
 def main():
     ext = sys.argv[1] if len(sys.argv) > 1 else os.path.join(
         ROOT, "build/release/extension/gdrive/gdrive.duckdb_extension")
@@ -387,6 +505,10 @@ def main():
         run_case(tools, "impersonation: reset while the answer is awaited", "second", "", [read],
                  ["no response from the service-account impersonation endpoint"], adc("federated"))
         writes(tools, token)
+        cleanup(tools, token)
+        ends_at_once(tools, token, files, account, adc)
+        external_access(tools, token, account)
+        sign_in(tools)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     if failures:

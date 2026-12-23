@@ -20,7 +20,7 @@
 // guard, so a normal query does not even call steady_clock. This matters: a
 // scan issues these on the hot path.
 //
-// NOT phase-split. httplib does not expose DNS/TCP/TLS/TTFB boundaries, so a
+// NOT phase-split. The transport does not expose DNS/TCP/TLS/TTFB times, so a
 // span here is one duration, not six. The phase breakdown is measured
 // separately by e2e/helpers/latency_breakdown.py against the same endpoints.
 // Do not add fake phase splits to this file to make the two look alike.
@@ -56,7 +56,7 @@ struct Span {
 	int attempt = 1;         //!< 1 = first try; >1 means this is a retry
 	int http_status = 0;     //!< 0 = transport failure, no response
 	size_t bytes = 0;        //!< response body length
-	bool fresh_conn = false; //!< paid DNS + TCP + TLS on this thread
+	bool fresh_conn = false; //!< paid DNS + TCP + TLS
 	int64_t range_off = -1;  //!< -1 when the request carried no Range
 	int64_t range_len = -1;
 };

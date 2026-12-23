@@ -6,6 +6,8 @@
 #include "gdrive_glob.hpp"
 #include "gdrive_weburl.hpp"
 
+#include "datazoo/http_duckdb/query.hpp"
+
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -124,6 +126,16 @@ std::string GetStringSetting(optional_ptr<FileOpener> opener, const std::string 
 // Secrets and settings resolve through the opener, which works for a client
 // connection AND for the database-level opener DuckDB uses when it opens an
 // ATTACHed database file (which has no ClientContext).
+//! DuckDB asks this for what goes through its file system (enable_external_access,
+//! allowed_directories, allowed_paths); the functions of this extension that
+//! take a path do not go through it.
+void RequireAccess(optional_ptr<FileOpener> opener, const std::string &path) {
+	auto context = FileOpener::TryGetClientContext(opener);
+	if (context) {
+		datazoo::http::RequireFileAccess(*context, path);
+	}
+}
+
 optional_ptr<FileOpener> RequireOpener(optional_ptr<FileOpener> opener, const std::string &context) {
 	if (!FileOpener::TryGetSecretManager(opener)) {
 		throw IOException("gdrive: no database context available to resolve '%s'", context);
@@ -1630,7 +1642,8 @@ void GDriveFileSystem::RemoveFile(const string &filename_in, optional_ptr<FileOp
 		throw IOException("gdrive: %s", parsed.error);
 	}
 	RefuseVersion(parsed.uri, "remove");
-	auto auth = GetAuthContext(context, filename);
+	// DuckDB 1.5 removes the output of an interrupted COPY.
+	auto auth = GetAuthContext(context, filename, /*cleanup=*/true);
 	auto client = CreateGDriveClient(auth);
 	bool permanent = GetBoolSetting(opener, "gdrive_permanent_delete", false);
 	MutateRemoveFile(*client, cache, auth, parsed.uri, permanent);
@@ -1651,20 +1664,21 @@ bool GDriveFileSystem::TryRemoveFile(const string &filename, optional_ptr<FileOp
 	// on a later failure, named in the error, so a re-run writes into it (user
 	// decision 2026-11-13). Either way no cleanup removes a native file.
 	// Removing one on purpose stays possible through RemoveFile / remove_file().
-	if (FileExists(filename, opener)) {
-		auto context = RequireOpener(opener, filename);
-		const string path = ToGDrivePath(filename);
-		auto parsed = ParseGDriveUri(path);
-		auto auth = GetAuthContext(context, path);
-		auto client = CreateGDriveClient(auth);
-		DriveFileMeta meta;
-		if (parsed.ok && TryResolvePath(cache, *client, auth, parsed.uri, meta) && meta.IsNativeGoogleFormat()) {
-			return false;
-		}
-		RemoveFile(filename, opener);
-		return true;
+	auto context = RequireOpener(opener, filename);
+	const string path = ToGDrivePath(filename);
+	auto parsed = ParseGDriveUri(path);
+	if (!parsed.ok || !HasAnyGDriveSecret(context)) {
+		return false;
 	}
-	return false;
+	auto auth = GetAuthContext(context, path, /*cleanup=*/true);
+	auto client = CreateGDriveClient(auth);
+	DriveFileMeta meta;
+	if (!TryResolvePath(cache, *client, auth, parsed.uri, meta) || meta.IsFolder() || meta.IsNativeGoogleFormat()) {
+		return false;
+	}
+	RefuseVersion(parsed.uri, "remove");
+	MutateRemoveFile(*client, cache, auth, parsed.uri, GetBoolSetting(opener, "gdrive_permanent_delete", false));
+	return true;
 }
 
 vector<OpenFileInfo> GDriveFileSystem::Glob(const string &path, FileOpener *opener) {
@@ -2012,6 +2026,7 @@ std::vector<GDriveItem> GDriveFileSystem::ResolveItems(const string &path_in, op
 		                            "them)",
 		                            path);
 	}
+	RequireAccess(opener, path);
 	std::vector<GDriveItem> items;
 	const bool literal = parsed.uri.kind == GDriveUriKind::FILE_ID || !HasGlobMetacharacters(path);
 	if (!literal) {
@@ -2115,6 +2130,7 @@ bool GDriveFileSystem::TryResolveLiteral(const string &path_in, optional_ptr<Fil
 	if (!parsed.ok) {
 		throw InvalidInputException("gdrive: %s", parsed.error);
 	}
+	RequireAccess(opener, path);
 	auto context = RequireOpener(opener, path);
 	if (!HasAnyGDriveSecret(context)) {
 		throw IOException("gdrive: no gdrive secret configured for '%s' -- %s", path, kNoSecretAdvice);

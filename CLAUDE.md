@@ -16,17 +16,17 @@ the code that cites it.
 | # | Decision | Consequence |
 |---|---|---|
 | **D-1** | **Real Google Drive is the only integration target. No fake Drive server, no HTTP replay, no test doubles.** The only exception is `scripts/test_broken_tls.py`: a local server that breaks connections; the replies it invents to get that far prove nothing about Google and are never evidence for Drive's behaviour. Supersedes HLD §10's "integration against a fake". | The merge gate needs the CI service-account secret. Fork PRs cannot run the live suite; they run build + pure-logic tests only. Accepted knowingly. |
-| **D-2** | `datazoo-oauth2` is built first and consumed here immediately; the `erpl-web` migration is deferred. | Time-boxed debt against REQ-A-02. Until it lands, no logic change is made to the extracted code that `erpl-web` would need to absorb. **Status 2026-11-13: migration done structurally** (erpl-web is now `erpl-odata`, submodule at the same pin `2a34635`, no copy left). **D-12 partly evidenced the same day:** erpl-odata at `e7cc326`, the library's Catch2 suite green (46 cases), 11 live Graph tests green incl. 5 writes, all over the library's `HttpClient` with client_credentials, no auth failure anywhere. **Not yet evidenced:** refresh_token, authorization_code (`OAuth2FlowV2`, the part most in need of a live gate), Datasphere (no credentials), Business Central's data path (`.env` names a non-existent environment; the token itself is accepted). So the freeze still holds. |
+| **D-2** | The HTTP client and the logins are the shared library's, `datazoo-http` (until 2026-12 `datazoo-oauth2`). This extension has no HTTP client, retry loop, pool or token cache of its own. | What is Google's stays here: `gdrive_repeat.cpp` (what an answer means), `gdrive_wire.cpp` (what the process shares, the query), `gdrive_client.cpp` (Drive's requests), `gdrive_auth.cpp` (which grant, which text). A change of the library is made there, with a test, never as a workaround here. See `docs/design/datazoo-http-move.md`. |
 | **D-3** | No FUSE/rclone benchmark, no go/no-go gate. | BRD §9's strongest alternative stays formally unanswered, so the README answers it in prose ("When you should NOT use this"). The GCS comparison still ships — REQ-NF-01 requires it. |
 | **D-4** | Public `github.com/DataZooDE/duckdb-gdrive`, target name `gdrive`, scheme `gdrive://`. | `INSTALL gdrive; LOAD gdrive;` after community acceptance. |
 | **D-5** | **Shared Drives are in v1.** Not a preference: a service account has no personal Drive storage quota and cannot own files in a My Drive, so a service-account-only user can write nowhere else. | The secret carries an optional `drive_id` root binding. Personal Drive works for user-OAuth secrets. **CI does not exercise the Shared Drive path yet:** its fixtures live in a My Drive folder (writes as the delegated user), and `gdrive_shared_drive.test` runs only once a `GDRIVE_CI_SHARED_DRIVE_ID` secret exists -- see "Known gap" under Live-test credentials. |
 | **D-6** | **`RemoveFile` trashes by default**; `SET gdrive_permanent_delete=true` opts into `files.delete`. | Trash is recoverable; a table-format cleanup routine deleting the wrong thing on someone's own Drive is not. |
 | **D-7** | **Docs export to `text/plain`** by default (`gdrive_docs_export_mime` to change); Sheets always `text/csv`. | Markdown is not byte-stable across exports, which would make `GetVersionTag`-keyed caching lie. |
-| **D-8** | Owner of `datazoo-oauth2`: Joachim Rosskopf (REQ-NF-06). | — |
+| **D-8** | Owner of `datazoo-http`: Joachim Rosskopf (REQ-NF-06). | — |
 | **D-9** | **No embedded OAuth client.** `PROVIDER authorization_code` will require the user's own `CLIENT_ID`/`CLIENT_SECRET`. | We deliberately do not match `gsheets`' `CREATE SECRET (TYPE gsheet);` one-liner, which is possible only because Evidence embeds a client id and hosts a redirect page. In exchange: no Google verification track, no CASA assessment for restricted Drive scopes, no 100-test-user cap, and nobody's consent screen says "DataZoo". The comfort gap is closed by D-10 instead. |
 | **D-10** | **`credential_chain` is the default provider**, resolving Application Default Credentials ourselves rather than via `google-cloud-cpp`. | `CREATE SECRET (TYPE gdrive);` works with no arguments after `gcloud auth application-default login`. See the pitfall below for why the SDK was rejected. The default provider changed from `config`, which could never succeed argument-less, so no working statement changed meaning. |
-| **D-11** | `datazoo-oauth2` is public at `github.com/DataZooDE/datazoo-oauth2`, consumed as a commit-pinned submodule. | Forced by community-extensions building this repo from source: a private submodule cannot be cloned by their builder. Reaffirms HLD §5.4's rejection of vendoring. |
-| **D-12** | The `erpl-web` migration gate runs that repo's **live** OAuth suites, not just its offline Catch2 binaries. | Needs real SAP Datasphere / Entra / Business Central credentials. Consistent with D-1: a suite that only proves the code compiles is not a gate. |
+| **D-11** | `datazoo-http` is public at `github.com/DataZooDE/datazoo-http`, consumed as a commit-pinned submodule. | Forced by community-extensions building this repo from source: a private submodule cannot be cloned by their builder. Reaffirms HLD §5.4's rejection of vendoring. |
+| **D-12** | Obsolete with D-2: the old OAuth classes that `erpl-web` shared are no longer built here (`DATAZOO_OAUTH2_OLD_CLIENT=OFF`). | -- |
 | **D-13** | **CalVer, `vYYYY.MM.DD`**, matching the other DataZoo extensions. | The community descriptor carries the CalVer string as `version:` (e.g. `2026.10.18`), as duckdb-sharepoint's does, and the tagged commit as `ref`/`variegata` -- the `ref` is what builds. (An earlier reading held that `version:` must be omitted as not valid semver; the v2026.10.18 submission carried it and merged and built fine, so it stays.) `src/gdrive_version.cpp` is a hardcoded string and `make check_stamp` fails if it does not match the tag; nothing compared them before v2026.08.01. |
 | **D-14** | **`gdrive_immutable_prefixes` is opt-in and empty by default.** | It skips the per-open metadata refresh for paths the user declares are never modified in place. The extension cannot verify the claim: Drive keeps a file id across an overwrite, returns no `ETag`, and *silently ignores* `If-Match` (verified 2026-08-01 — a bogus precondition returns `206` and the data, not `412`). So it is a user assertion, and the promise is stronger than "not overwritten": not modified, not replaced, and not deleted-and-recreated while the process runs. |
 | **D-15** | **Sheets are read and written by range through the Sheets API v4** (`sheets.googleapis.com`), not by exporting and re-uploading CSV. `read_sheet_range` / `COPY … (FORMAT sheet_range, RANGE 'Tab!A1' [, HEADER] [, OVERWRITE \| APPEND])`, parallel to duckdb-sharepoint's `excel_range`. The name `gsheet` is not used anywhere (the `gsheets` community extension owns `read_gsheet` / `FORMAT gsheet`). | A CSV re-upload (`files.update` with `text/csv` onto the Sheet) was rejected: it replaces EVERY tab with one, drops formulas, formats, charts and named ranges, and can change values it never meant to (a converted CSV is re-parsed as if typed, so text such as `00123` or `=1+1` need not stay text). It is also exactly what `RefuseReplacing` exists to stop. The Sheets API changes only the cells it is told to, keeps the file id, and can do a new tab + clear + write in one atomic `batchUpdate`. The cost: a second API host (`HostRequest`), the Sheets API enabled on the billed project (a new `SERVICE_DISABLED` error kind), and the full `drive` scope to write. A `gdrive://` PATH that names nothing gets a new Sheet (2026-11-13; `CREATE false` opts out; ids/addresses and data-file names never create): ONE metadata-only Drive `files.create` -- the only create in the extension that cannot reserve an id, so it is sent once and recovered by an appProperties nonce, fail closed (see "Creating a native Sheet" below). Created last, in finalize; LEFT in place on a later Sheets failure, named in the error. |
@@ -395,22 +395,22 @@ separate `GDriveErrorKind`. Without that split the message sends people to
 audit Drive sharing for a problem entirely inside their token. Fix is
 `--scopes=openid,https://www.googleapis.com/auth/drive`.
 
-**Consuming `datazoo-oauth2` has three traps, all hit for real.** The library
-was extracted from `erpl-web` and kept `namespace erpl_web`, so its headers
-collide with a consumer that still has its own copies of anything. (1) Its
-`tracing.hpp` defines `ERPL_TRACE_*` and an `erpl_web::ErplTracer` alias —
-define `DATAZOO_OAUTH2_USE_HOST_TRACING` if you have your own. (2) Its
-`http_client.hpp` does `using namespace duckdb;` at **global** scope; include
-it earlier than the previous order did and unqualified names start resolving
-into `duckdb::` — this made `EnumType` ambiguous in an erpl-web test file that
-neither header had ever been near. Include the tiny `odata_version.hpp` when
-that is all you need. (3) DuckDB *exports* the extension target, so any
-library it links must `install(... EXPORT "${DUCKDB_EXPORT_SET}")` or CMake
-refuses to generate. All three are fixed upstream now; the pattern is what to
-remember.
+**Consuming `datazoo-http` has traps of its own.** (1) DuckDB 1.5
+removes the output of a failed or interrupted `COPY` while the query is still
+marked as interrupted (2.0 leaves remote files), and a file handle cancels its
+upload in the same state on both. A request that obeys that flag then leaves half a file in Drive:
+cleanup (`RemoveFile`, `TryRemoveFile`, `CancelUpload`) uses
+`GDriveQuery::ForCleanup`, which has a deadline instead. (2) A kept connection
+that turns out to be gone is replaced at once and the request sent again,
+outside the five attempts, for everything that may be repeated.
+`policy.observe` sees both sends, so counters, trace and `AttemptLog` do too.
+(3) The upload loop's chunk must never be repeated by the library: only the
+session knows what arrived. `Repeat::NEVER` plus `pooled`. (4) DuckDB
+*exports* the extension target, so any library it links must
+`install(... EXPORT "${DUCKDB_EXPORT_SET}")`.
 
 **`OAuth2Browser` does not check for a display.** It shells out to `xdg-open`
-and hopes, so on a headless host the flow blocks until the callback handler
+and hopes, so on a headless host the flow blocks until the listener
 times out and then reports a *timeout* — which reads as "you were too slow"
 rather than "this machine has no browser". `CanLaunchBrowser` in
 `gdrive_oauth_params.cpp` is checked before the flow starts. Note

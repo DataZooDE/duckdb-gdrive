@@ -1,6 +1,6 @@
 # Moving duckdb-gdrive to datazoo-http
 
-Status: accepted. All recommendations of section 9 are taken.
+Status: carried out. All recommendations of section 9 were taken. "Today" and "Before" mean the state before the move.
 
 `datazoo-http` is the renamed `datazoo-oauth2`. This extension has its own HTTP client (`gdrive_client.cpp`), its own token
 requests (`gdrive_auth.cpp`, `gdrive_service_account_duckdb.cpp`), and uses the library's old classes for the browser login.
@@ -84,7 +84,7 @@ result is the same (reserved id, overwrite, move, trash). "Once": never sent aga
 | TLS | verification always on; the system's store, `SSL_CERT_FILE` works on Linux [M] | the same |
 | URL encoding | done here. httplib 0.53.1 (2.0) sends it as given; httplib 0.27 (1.5.6) rebuilds the query | sent byte for byte on both lines |
 | `User-Agent` | `cpp-httplib/0.53.1` [M] | `duckdb-gdrive/<version>` |
-| Largest answer | no limit | per call: the requested range or known file size plus some room, 4 GiB otherwise. The library's 64 MiB default would break exports and the answer 200 to a range |
+| Largest answer | no limit | 4 GiB for every call (first planned: the requested range plus some room, but Drive may answer a range with the whole file). The library's 64 MiB default would break that and exports |
 | Counters, trace | counted per try; the trace holds attempt, status, bytes, range, `fresh_conn` | the same names and meaning, written in the observer |
 | DuckDB's HTTP log | empty | one entry per try; tokens, upload session ids and query values redacted |
 | Ctrl-C | has no effect until the server answers: answer after 12 s, query ends after 12.1 s [M] | section 5 |
@@ -271,6 +271,7 @@ many files, side by side; returning rows of `read_gdrive_files`, `search_gdrive`
 - Memory and speed: nothing measured yet. Section 4 is read from the code.
 - The crash itself was not reproduced again; the measured build already has the patch.
 - The hang with a line end in the token was cut off at 150 s. Read since: httplib refuses the header, sends nothing, and still waits
+  for an answer until the 60 s time-out, five times.
 - Proxies: only checked for reading metadata, not for tokens or uploads.
 - `ATTACH` of a database on Drive and DuckLake: that they have no `ClientContext` was read, not tried.
 - The telemetry library has its own TLS client. Whether it can raise SIGPIPE was not examined; it is not part of this move.

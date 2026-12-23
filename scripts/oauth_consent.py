@@ -87,7 +87,7 @@ def main() -> int:
         "state": state,
         # Google issues NO refresh token without both of these. This is the
         # one genuinely Google-shaped requirement in the whole OAuth flow
-        # (HLD section 5.3) and the reason datazoo-oauth2 grew a generic
+        # (HLD section 5.3) and the reason datazoo-http has a generic
         # extra_auth_params map rather than a Google branch.
         "access_type": "offline",
         "prompt": "consent",

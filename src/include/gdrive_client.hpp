@@ -16,7 +16,7 @@ namespace gdrive {
 
 // ---------------------------------------------------------------------------
 // The Drive API v3 transport. DuckDB-coupled (it uses DuckDB's vendored
-// httplib), so everything here is exercised by LIVE tests against real Google
+// datazoo::http), so everything here is exercised by LIVE tests against real Google
 // Drive -- there is no fake and no replay (decision D-1).
 //
 // Kept behind a narrow interface so the filesystem, resolver and uploader all
