@@ -441,6 +441,95 @@ def writes(tools, token):
     check(f"{name}: the session is cancelled", count(peer, "DELETE") == 1, str(peer.requests)[-600:])
 
 
+def after_the_stop(tools, token):
+    """A query that failed or was interrupted: DuckDB marks it as stopped, and what is needed to leave things in order
+    goes out all the same."""
+    many = ("COPY (SELECT md5(range::VARCHAR) a, CASE WHEN range = {} THEN error('boom') ELSE 1 END b "
+            "FROM range(1200000)) TO 'gdrive://d' (FORMAT csv, FILE_SIZE_BYTES '1MB');")
+    one = "SET threads = 1;"
+    upload = lambda line: "uploadType=multipart" in line
+    old = subprocess.run([tools[0], "--version"], capture_output=True, text=True).stdout.startswith("v1.")
+    count = lambda peer, part: sum(part in line for line in peer.requests)
+
+    # DuckDB 1.5 does not remove these
+    for name, row, at in [] if old else [("a COPY into several files that fails", 1100000, None),
+                                         ("a COPY into several files that is interrupted", -1, upload)]:
+        kept = Remembers()
+        peer, _ = run_case(tools, name, kept, token, [one, many.format(row)], [] if at else ["boom"], interrupt_at=at)
+        check(f"{name}: its files are removed", count(peer, "uploadType=multipart") > (0 if at else 1) and
+              not kept.like("data_.*"), f"{count(peer, 'uploadType=multipart')} sent, left: {kept.like('data_.*')}")
+
+    renames = lambda line: line.startswith("PATCH") and "addParents" in line
+    for name, sql in [("Ctrl-C while move_file replaces a file", "SELECT move_file('gdrive://a.csv', 'gdrive://b.csv');"),
+                      ("Ctrl-C while COPY replaces a file", "COPY (SELECT 1) TO 'gdrive://b.csv';")]:
+        for how in ["200 OK", "503 Service Unavailable"]:
+            kept = Remembers()
+            kept.add("a.csv")
+            kept.add("b.csv")
+            answered = []
+
+            def once(line, headers, kept=kept, answered=answered, how=how):
+                answer = kept(line, headers)
+                if renames(line) and not answered and how != "200 OK":
+                    answered.append(line)
+                    return how, {}, {}
+                return answer
+            run_case(tools, f"{name}, answer {how[:3]}", once, token, [one, sql], [], interrupt_at=renames)
+            check(f"{name}, answer {how[:3]}: one file has the name", kept.named("b.csv") == 1, str(kept.files))
+
+    # a removal that the user asked for stops with the query
+    name = "Ctrl-C while many files are removed"
+    kept = Remembers()
+    for i in range(20):
+        kept.add(f"{i}.csv")
+    run_case(tools, name, kept, token, [one, "SELECT count(remove_file('gdrive://' || i || '.csv')) FROM range(20) t(i);"],
+             [], interrupt_at=lambda line: line.startswith("PATCH"))
+    check(f"{name}: it stops", len(kept.like(".*csv")) >= 18, str(kept.like(".*csv")))
+
+    # rows that are in the Sheet are there, and appending them again would double them
+    def sheet(line, headers):
+        if sheet.slow and sheet.slow in line:
+            sheet.slow = None
+            time.sleep(1.5)
+        if ":append" in line:
+            sheet.rows += len(json.loads(headers[""])["values"])
+            return "200 OK", {}, {"updates": {"updatedRange": f"Tab!A1:B{sheet.rows}"}}
+        return other(line, headers)
+    other = until(lambda *_: False)
+    sheet.rows, sheet.slow = 0, None
+    limit = "SET max_execution_time = 1000;"  # a statement that runs out of time shows its error, Ctrl-C ends the CLI
+    wide = "COPY (SELECT repeat('x', 30000) a FROM range(400)) TO 'gdrive://id:abc' (FORMAT sheet_range, RANGE 'Tab!A1'"
+    for what, mode, at in [] if old else [("append", ", APPEND", ":append"), ("write", "", ":batchUpdate")]:  # 1.5 has no limit
+        sheet.slow = at
+        name = f"time-out between two parts of a Sheets {what}"
+        peer, _ = run_case(tools, name, sheet, token, [limit, wide + mode + ", HEADER false);"],
+                           ["was partially written", "of 400 rows landed", "maximum execution time"], never=[": 0 of 400"])
+        check(f"{name}: one part was sent", count(peer, at) == 1, str(peer.requests))
+    name = "Ctrl-C between two parts of a Sheets append"
+    peer, _ = run_case(tools, name, sheet, token, [wide + ", APPEND, HEADER false);"], [],
+                       interrupt_at=lambda line: ":append" in line)
+    check(f"{name}: one part was sent", count(peer, ":append") == 1, str(peer.requests))
+    name = "Ctrl-C while dates are appended"
+    peer, _ = run_case(tools, name, sheet, token,
+                       ["COPY (SELECT DATE '2026-01-01' a) TO 'gdrive://id:abc' (FORMAT sheet_range, RANGE 'Tab!A1', "
+                        "APPEND, HEADER false);"], [], interrupt_at=lambda line: ":append" in line)
+    check(f"{name}: they are shown as dates", count(peer, ":batchUpdate") == 1, str(peer.requests))
+
+    # the site's pause is for work, not for the cancel that ends it
+    name = "Ctrl-C while a chunk waits for a limit" # nothing is published, so nothing has to be removed
+
+    def limited(line, headers):
+        if line.startswith("PUT"):
+            return "429 Too Many Requests", {"Retry-After": "30"}, {}
+        return other(line, headers)
+    peer, took = run_case(tools, name, limited, token,
+                          [one, "SET gdrive_upload_chunk_bytes = 262144;",
+                           "COPY (SELECT repeat('x', 1000) FROM range(2000)) TO 'gdrive://x.csv' (HEADER false);"], [],
+                          interrupt_at=lambda line: line.startswith("PUT"))
+    check(f"{name}: the session is cancelled at once", count(peer, "DELETE") == 1 and took < 4,
+          f"{took:.1f} s, {peer.requests}")
+
+
 def cut_answers(tools, token):
     """An answer that breaks off says nothing, whatever status it began with."""
     big = ["SET gdrive_upload_chunk_bytes = 262144;",
@@ -562,13 +651,10 @@ statement ok one
 SET GLOBAL enable_external_file_cache = false;
 
 statement ok one
-CALL enable_logging('HTTP', storage = 'memory');
-
-statement ok one
 ATTACH 'gdrive://id:abc' AS z (READ_ONLY);
 
 statement ok one
-CALL truncate_duckdb_logs();
+CALL enable_logging('HTTP', storage = 'memory');
 
 statement error one
 SELECT count(*) FROM range(10000000000) t(i) WHERE hash(i) = 1 OR (i = 500000 AND error('boom') IS NULL);
@@ -725,6 +811,7 @@ def main():
         run_case(tools, "impersonation: reset while the answer is awaited", "second", "", [read],
                  ["no response from the service-account impersonation endpoint"], adc("federated"))
         writes(tools, token)
+        after_the_stop(tools, token)
         cut_answers(tools, token)
         tokens(tools, files, tmp)
         log(tools, files)

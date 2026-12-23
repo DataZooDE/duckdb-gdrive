@@ -63,7 +63,7 @@ result is the same (reserved id, overwrite, move, trash). "Once": never sent aga
 | `StartResumableUpload` | POST or PATCH | repeatable | `X-Upload-Content-Type`; the session URL must be on `https://www.googleapis.com/` |
 | `UploadChunk` | PUT to the session, **without** bearer | own loop | 308 with `Range`; status query `bytes */*`; chunk sent without a copy (PR 67) |
 | `CancelUpload` | DELETE to the session | once | from a destructor, 5 s time-outs, errors ignored |
-| `Delete`, `Move` | PATCH or DELETE | repeatable | also called by DuckDB's cleanup after a failed `COPY` |
+| `Delete`, `Move` | PATCH or DELETE | repeatable | `Delete` also for DuckDB's cleanup after a failed `COPY` |
 | `HostRequest`: grid data | GET | read | Sheets |
 | `HostRequest`: `batchUpdate` | POST | repeatable if the caller says so | Sheets |
 | `HostRequest`: `values.append` | POST | once | Sheets |
@@ -107,8 +107,12 @@ PR 67 must not get worse. Rules for the implementation, each with a test or meas
 ## 5. The query
 
 **Finding the query.** File handles hold no `ClientContext` today. `OpenFile` receives an opener that has one for ordinary queries but
-not for `ATTACH`. The handle keeps a weak reference to it, for cancelling and logging. Without one, a request cannot be cancelled, as
-today.
+not for `ATTACH` on 1.5.6. The handle keeps a weak reference to it, for cancelling and logging. Without one, a request cannot be
+cancelled, as today, and is logged for the database.
+
+On 2.0 `ATTACH` passes the connection that runs it. Its handle must not keep that connection: other connections read the file, at a time
+when the first one runs something else, has failed, or is gone. DuckDB marks such files (`FILE_FLAGS_MULTI_CLIENT_ACCESS`, both
+versions), and the library's `OwningQuery` returns no query for them.
 
 **Ctrl-C and query time-out**
 
@@ -119,12 +123,26 @@ today.
 | an upload between two chunks | ends; the session is cancelled at Google |
 | cleanup: `TryRemoveFile`, `RemoveFiles`, `CancelUpload`, and tokens for them | **not** cancelled by the query |
 
-**Found while doing it:** only `CancelUpload` needs that. DuckDB 2.0 leaves remote files of a failed `COPY` alone, and 1.5.6 skips the
-removal for output in several files; an unfinished upload publishes nothing. Removals therefore obey the query, so that Ctrl-C also
-ends a `SELECT remove_file(...)` over many files. The reasoning as planned:
+DuckDB removes the output of a failed `COPY` while the query is already interrupted, and it marks a query as interrupted on every
+error, not only on Ctrl-C. If the cleanup obeyed that flag, files would stay in Drive. This is so on 2.0 for output in several files;
+1.5.6 does not remove those. (An earlier version of this text said that 2.0 leaves them alone too. It does so only for the prefixes on
+a fixed list, and `gdrive://` is not on it.)
 
-The last line is the main trap of the move. DuckDB removes the output of a failed `COPY` while the query is already interrupted. If the
-cleanup obeyed the same flag, half-written files would stay in Drive. Cleanup gets a deadline of its own instead (30 s in total).
+So these run "to the end": they go on after a stop, until Google has said nothing for 30 s. The time counts for the query as a whole
+and starts anew with every answer, so a hundred files on a dead line do not take a hundred times 30 s.
+
+| Runs to the end | because otherwise |
+|---|---|
+| `TryRemoveFile` | the files of a failed `COPY` stay |
+| the move that replaces a file: move, look-up if the outcome is unknown, delete | two files have one name, and the path is unusable |
+| writing into a Sheet: each request. Between two, a stop ends it with the number of rows that landed, after their date format is set | the user does not know what landed, and repeating an `APPEND` doubles it |
+| creating a Sheet | it is there and nobody was told |
+
+`TryRemoveFile` for a stopped query does nothing for a path that this query never published: DuckDB also asks for the target of an
+upload that was cut short, and Ctrl-C would otherwise wait 30 s when Google is silent or wants a pause.
+
+`RemoveFile` obeys the query: DuckDB does not use it for cleanup, and Ctrl-C must end a `SELECT remove_file(...)` over many files.
+`CancelUpload` has 5 s and does not wait for a pause that Google asked for.
 
 **`enable_external_access = false`**
 
@@ -277,7 +295,7 @@ many files, side by side; returning rows of `read_gdrive_files`, `search_gdrive`
 - The hang with a line end in the token was cut off at 150 s. Read since: httplib refuses the header, sends nothing, and still waits
   for an answer until the 60 s time-out, five times.
 - Proxies: only checked for reading metadata, not for tokens or uploads.
-- `ATTACH` of a database on Drive and DuckLake: that they have no `ClientContext` was read, not tried.
+- DuckLake: not tried with the new code.
 - The telemetry library has its own TLS client. Whether it can raise SIGPIPE was not examined; it is not part of this move.
 
 ## 11. Measured after the move

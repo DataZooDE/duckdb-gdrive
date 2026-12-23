@@ -398,10 +398,19 @@ audit Drive sharing for a problem entirely inside their token. Fix is
 **Consuming `datazoo-http` has traps of its own.** (1) A file handle
 cancels its upload while the query is still marked as interrupted. A request
 that obeys that flag never goes out, so `CancelUpload` uses
-`GDriveQuery::ForCleanup`, which has a deadline instead. (DuckDB's own removal
-of a failed `COPY`'s files does not reach Drive: 2.0 leaves remote files alone,
-1.5.6 skips it for output in several files. An unfinished upload publishes
-nothing, so single files need none.) (2) A kept connection
+`GDriveQuery::ForCleanup`, which has a deadline instead. **DuckDB marks a query
+as interrupted on EVERY error**, not only Ctrl-C, and then calls `TryRemoveFile`
+for the files of a failed `COPY` (2.0, for output in several files; `gdrive://`
+is not on DuckDB's list of remote prefixes, so these are not "remote" to it).
+That, and what must not be left half done (a move that replaces a file, a Sheet
+written in parts), runs in `GDriveQuery::ToTheEnd`: it goes on until Google has
+said nothing for 30 s since the stop. `RemoveFile` obeys the query, so that
+Ctrl-C ends a `SELECT remove_file(...)` over many files. (1b) An `ATTACH`ed file
+is read by every connection. Never keep the `ClientContext` of the one that
+attached it: its interrupts stop the others, and logging through its logger,
+which is freed after each statement, crashes DuckDB. `GDriveQuery(opener, flags)`
+decides. The same holds for whoever waits for another thread's fetch (block
+cache, metadata cache): the leader may belong to another query. (2) A kept connection
 that turns out to be gone is replaced at once and the request sent again,
 outside the five attempts, for everything that may be repeated.
 `policy.observe` sees both sends, so counters, trace and `AttemptLog` do too.

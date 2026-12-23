@@ -1672,7 +1672,14 @@ bool GDriveFileSystem::TryRemoveFile(const string &filename, optional_ptr<FileOp
 	if (!parsed.ok || !HasAnyGDriveSecret(context)) {
 		return false;
 	}
-	auto auth = GetAuthContext(context, path);
+	// The query that failed is marked as interrupted by then. DuckDB also asks
+	// for files that never got as far as Drive: those cost no request, so that
+	// Ctrl-C ends an upload at once even if Google is silent.
+	const GDriveQuery query(context);
+	if (query.Stopped() && !query.Published(path)) {
+		return false;
+	}
+	auto auth = GetAuthContext(context, path, query.ToTheEnd());
 	auto client = CreateGDriveClient(auth);
 	DriveFileMeta meta;
 	if (!TryResolvePath(cache, *client, auth, parsed.uri, meta) || meta.IsFolder() || meta.IsNativeGoogleFormat()) {
@@ -2178,6 +2185,7 @@ GDriveNativeCreate GDriveFileSystem::CreateNativeFile(const string &path, option
 	char nonce[33];
 	snprintf(nonce, sizeof(nonce), "%016llx%016llx", static_cast<unsigned long long>(gen()),
 	         static_cast<unsigned long long>(gen()));
+	client->FinishWhatBegins(); // the Sheet has no reserved id, so only the answer says that it is there
 	auto resp = client->CreateNative(target.parent_id, target.name, mime_type, nonce);
 	if (!resp.ok) {
 		ThrowGDriveError(resp.error, path);

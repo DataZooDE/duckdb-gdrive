@@ -861,7 +861,7 @@ than opening nothing and timing out. `REDIRECT_PORT` (default `8020`) changes
 the loopback port if that one is taken; on a web client it has to match what
 you registered.
 
-`authorization_code` secrets cannot be used for an `ATTACH`ed database file:
+On DuckDB 1.5, `authorization_code` secrets cannot be used for an `ATTACH`ed database file:
 refreshing them writes to the session, which the database-level opener
 DuckDB uses for attached files does not have. Such an ATTACH fails with an
 error that says so.
@@ -932,8 +932,9 @@ and nothing registered that is not here.
 SELECT name, value FROM duckdb_settings() WHERE name LIKE 'gdrive%';
 ```
 
-An `ATTACH`ed database file sees only **global** settings, so a `gdrive_*`
-setting made with a plain `SET` does not apply to it -- use `SET GLOBAL`.
+On DuckDB 1.5, an `ATTACH`ed database file sees only **global** settings, so a
+`gdrive_*` setting made with a plain `SET` does not apply to it -- use
+`SET GLOBAL`. DuckDB 2.0 takes the settings of the session that attaches it.
 
 ## Diagnostics
 
@@ -968,8 +969,12 @@ SELECT * FROM duckdb_logs_parsed('HTTP');
 
 Ctrl-C ends a read, or a pause before a retry, at once. A write that is on its
 way is waited for, so that you know whether it happened; an interrupted upload
-is cancelled at Google and publishes nothing. Files that a `COPY` into
-several files had already finished stay.
+is cancelled at Google and publishes nothing. What must be finished once it has
+begun, such as replacing a file, is finished, and an interrupted write into a
+Sheet says how many rows landed. When a `COPY` into several files fails or is
+interrupted, DuckDB 2.0 removes the files it had already finished; DuckDB 1.5
+leaves them. If Google does not answer meanwhile, all this ends after 30
+seconds.
 
 Two environment variables, both **off** unless set. Neither is a DuckDB
 setting: they are read once at first use, so a flag cannot flip underneath a
@@ -1057,8 +1062,9 @@ discovered later.
   provoked against the real API; rate limits (403/429) only against captured
   Drive response bodies, because exhausting real quota degrades Drive for
   everyone on that account.
-- **`ATTACH` of a DuckDB database file is read-only** and uses global settings
-  only. Writable attachment is impossible: Drive has neither atomic renames nor
+- **`ATTACH` of a DuckDB database file is read-only** (for its settings see
+  above). Every connection reads it, so Ctrl-C ends a scan of it only between two
+  requests. Writable attachment is impossible: Drive has neither atomic renames nor
   byte-offset writes.
 - **Native Sheets and Docs are re-exported per open**, and a Sheet *exported*
   through `read_csv` gives its first tab only -- `read_sheet_range` reads any

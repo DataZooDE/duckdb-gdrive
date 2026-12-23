@@ -251,6 +251,11 @@ public:
 	virtual DriveResponse Move(const std::string &file_id, const std::string &new_parent_id,
 	                           const std::string &new_name, const std::string &old_parent_id) = 0;
 
+	//! Before the first of several requests that leave a mess if only some are
+	//! sent. Throws if the query is stopped by now; from then on this client goes
+	//! on without regard to that (GDriveQuery::ToTheEnd).
+	virtual void FinishWhatBegins() = 0;
+
 	virtual const DriveCallStats &Stats() const = 0;
 	virtual void ResetStats() = 0;
 };

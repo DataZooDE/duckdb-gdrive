@@ -1181,6 +1181,11 @@ public:
 		return Execute(std::move(call));
 	}
 
+	void FinishWhatBegins() override {
+		query_.Check();
+		query_ = query_.ToTheEnd();
+	}
+
 	const DriveCallStats &Stats() const override {
 		return stats_;
 	}
