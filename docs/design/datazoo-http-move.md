@@ -1,6 +1,6 @@
 # Moving duckdb-gdrive to datazoo-http
 
-Status: proposed. Section 9 holds the open questions. No code has been changed.
+Status: accepted. All recommendations of section 9 are taken.
 
 `datazoo-http` is the renamed `datazoo-oauth2`. This extension has its own HTTP client (`gdrive_client.cpp`), its own token
 requests (`gdrive_auth.cpp`, `gdrive_service_account_duckdb.cpp`), and uses the library's old classes for the browser login.
@@ -247,7 +247,7 @@ filled (costs a second chunk of memory, so only as an option); listing the folde
 many files, side by side; returning rows of `read_gdrive_files`, `search_gdrive` and `gdrive_changes` page by page with the library's
 `PagedScan` instead of collecting them first. Parallel reads of one file are already DuckDB's business.
 
-## 9. Open questions
+## 9. Questions, decided as recommended
 
 1. **What does `enable_external_access = false` block?**
    a) *Recommended:* DuckDB's own rule. Everything is refused, except paths the user allowed with `allowed_directories` or
@@ -270,7 +270,7 @@ many files, side by side; returning rows of `read_gdrive_files`, `search_gdrive`
 - DuckDB 1.5.6, macOS and Windows: nothing measured.
 - Memory and speed: nothing measured yet. Section 4 is read from the code.
 - The crash itself was not reproduced again; the measured build already has the patch.
-- The hang with a line end in the token was cut off at 150 s; how long it really lasts, and its exact cause, were not looked up.
+- The hang with a line end in the token was cut off at 150 s. Read since: httplib refuses the header, sends nothing, and still waits
 - Proxies: only checked for reading metadata, not for tokens or uploads.
 - `ATTACH` of a database on Drive and DuckLake: that they have no `ClientContext` was read, not tried.
 - The telemetry library has its own TLS client. Whether it can raise SIGPIPE was not examined; it is not part of this move.

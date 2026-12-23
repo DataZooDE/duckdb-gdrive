@@ -117,7 +117,9 @@ class Peer:
     reset   reads the request, resets the connection while the client waits for the answer;
     early   resets right after the handshake;
     kept    answers "not found" on a connection it says it keeps, then resets it;
-    second  answers the first request (a token), resets on the next connection's request."""
+    second  answers the first request (a token), resets on the next connection's request;
+    a function of the request line and the headers: returns (status, headers, document) to answer, "reset", or
+            "silent" to say nothing until the client goes."""
 
     def __init__(self, files, kind):
         self.kind = kind
@@ -125,6 +127,7 @@ class Peer:
         self.context.load_cert_chain(files["cert"], files["key"])
         self.handshakes = 0
         self.requests = []
+        self.seen = []  # (request line, headers with lower-case names)
         self.listener = socket.create_server(("127.0.0.1", 0))
         self.port = self.listener.getsockname()[1]
         threading.Thread(target=self._accept, daemon=True).start()
@@ -168,12 +171,35 @@ class Peer:
         tls.sendall(b"HTTP/1.1 %s\r\nContent-Type: application/json\r\nConnection: keep-alive\r\n"
                     b"Content-Length: %d\r\n\r\n" % (status, len(body)) + body)
 
+    def _follow(self, tls):
+        while True:
+            lines = self._read_request(tls).decode(errors="replace").split("\r\n")
+            if not lines[0]:
+                return
+            headers = {k.lower(): v.strip() for k, _, v in (line.partition(":") for line in lines[1:])}
+            self.requests.append(lines[0])
+            self.seen.append((lines[0], headers))
+            what = self.kind(lines[0], headers)
+            if what == "reset":
+                self._reset(tls)
+                return
+            if what == "silent":
+                tls.recv(1)
+                return
+            status, extra, doc = what
+            body = json.dumps(doc).encode()
+            tls.sendall(b"".join([f"HTTP/1.1 {status}\r\nContent-Length: {len(body)}\r\n".encode(),
+                                  *(f"{k}: {v}\r\n".encode() for k, v in extra.items()), b"\r\n", body]))
+
     def _serve(self, raw):
         try:
             tls = self.context.wrap_socket(raw, server_side=True)
             self.handshakes += 1
             if self.kind == "early":
                 self._reset(tls)
+                return
+            if callable(self.kind):
+                self._follow(tls)
                 return
             request = self._read_request(tls)
             self.requests.append(request.split(b"\r\n")[0].decode(errors="replace"))
@@ -200,32 +226,120 @@ def check(name, cond, detail=""):
         failures.append(name)
 
 
-def run_case(tools, name, kind, secret, statements, expect, env_extra=None):
-    """The statements against a connection that breaks, then SELECT 'still here'."""
+def run_case(tools, name, kind, secret, statements, expect, env_extra=None, reached=True, interrupt_after=None):
+    """The statements against a connection that breaks, then SELECT 'still here'. Returns the peer and the seconds.
+    `reached`: must the server be reached (None: either way)? `interrupt_after`: Ctrl-C that many seconds after the
+    first request; the CLI then ends, so the last statement is not expected."""
     cli, ext, files, tmp = tools
     peer = Peer(files, kind)
     env = {"PATH": os.environ.get("PATH", "/usr/bin"), "HOME": tmp, "LD_PRELOAD": files["shim"],
            "GDRIVE_TLS_TEST_PORT": str(peer.port), "SSL_CERT_FILE": files["cert"],
-           "DATAZOO_DISABLE_TELEMETRY": "1", **(env_extra or {})}
+           "DATAZOO_DISABLE_TELEMETRY": "1", "DUCKDB_AGENT_MODE": "0", **(env_extra or {})}
     sql = "\n".join([f"LOAD '{ext}';", f"CREATE TEMPORARY SECRET g (TYPE gdrive{secret});", *statements,
                      "SELECT 'still here';", ""])
+    started = time.monotonic()
+    p = subprocess.Popen([cli, "-unsigned", "-no-init", "-no-agent", "-csv"], stdin=subprocess.PIPE,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, cwd=tmp)
+    if interrupt_after is not None:
+        def interrupt():
+            while not peer.requests and p.poll() is None:
+                time.sleep(0.05)
+            time.sleep(interrupt_after)
+            nonlocal started
+            started = time.monotonic()
+            p.send_signal(signal.SIGINT)
+        threading.Thread(target=interrupt, daemon=True).start()
     try:
-        p = subprocess.run([cli, "-unsigned", "-no-init", "-no-agent", "-csv"], input=sql, capture_output=True,
-                           text=True, env=env, cwd=tmp, timeout=120)
+        p.stdout_text, p.stderr_text = p.communicate(sql, timeout=120)
     except subprocess.TimeoutExpired:
+        p.kill()
+        p.communicate()
         check(f"{name}: DuckDB ends", False, "still running after 120 s")
-        return
+        return peer, 120
     finally:
         peer.close()
-    text = p.stdout + p.stderr
+    took = time.monotonic() - started
+    text = p.stdout_text + p.stderr_text
     died = signal.Signals(-p.returncode).name if p.returncode < 0 else ""
     check(f"{name}: DuckDB is not ended by a signal", not died, f"killed by {died}; output: {text[-300:]!r}")
     if died:
-        return
-    check(f"{name}: the server was reached", peer.handshakes > 0, text[-500:])
-    check(f"{name}: the next statement is answered", "still here" in p.stdout, text[-500:])
+        return peer, took
+    if reached is not None:
+        check(f"{name}: the server was {'' if reached else 'not '}reached", (peer.handshakes > 0) == reached, text[-500:])
+    if interrupt_after is None:
+        check(f"{name}: the next statement is answered", "still here" in p.stdout_text, text[-500:])
     for fragment in expect:
         check(f"{name}: the output says {fragment!r}", fragment in text, text[-800:])
+    return peer, took
+
+
+# Replies invented to get as far as the request that breaks. They prove nothing about Google.
+ID = "invented0000000000000000000000000"
+SESSION = "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=invented"
+
+
+def until(breaks, how="reset"):
+    """Answers what leads there, then breaks every request for which `breaks(line, headers)` is true."""
+    def follow(line, headers):
+        method, target = line.split(" ")[:2]
+        if breaks(line, headers):
+            return how
+        if "/files/generateIds" in target:
+            return "200 OK", {}, {"ids": [ID]}
+        if "uploadType=resumable" in target and "upload_id" not in target:
+            return "200 OK", {"Location": SESSION}, {}
+        if method == "PUT":
+            last = headers["content-range"].split(" ")[1].split("/")[0].split("-")[1]
+            return "308 Resume Incomplete", {"Range": f"bytes=0-{last}"}, {}
+        if method == "DELETE":
+            return "204 No Content", {}, {}
+        if target.startswith("/v4/spreadsheets/"):
+            return "200 OK", {}, {"sheets": [{"properties": {
+                "sheetId": 0, "title": "Tab", "gridProperties": {"rowCount": 100, "columnCount": 26}}}]}
+        if target.startswith(f"/drive/v3/files/{ID}"):
+            return "404 Not Found", {}, {"error": {"code": 404, "errors": [{"reason": "notFound"}]}}
+        if target.startswith("/drive/v3/files?"):
+            return "200 OK", {}, {"files": []}
+        return "200 OK", {}, {"id": "abc", "name": "abc", "mimeType": "application/vnd.google-apps.spreadsheet"}
+    return follow
+
+
+def writes(tools, token):
+    """What is sent again after a break, and what is not."""
+    def count(peer, part):
+        return sum(part in line for line in peer.requests)
+
+    # a small file is one request and carries a reserved id, so it may be repeated
+    name = "small upload: reset while the answer is awaited"
+    peer, _ = run_case(tools, name, until(lambda line, _: "uploadType=multipart" in line), token,
+                       ["COPY (SELECT 1) TO 'gdrive://x.csv';"], ["Nothing was written: the reserved id is unused"])
+    check(f"{name}: sent 5 times", count(peer, "uploadType=multipart") == 5, str(peer.requests))
+
+    # a chunk that broke is never sent again blindly: the session is asked first
+    name = "large upload: reset while a chunk is sent"
+    big = ["SET gdrive_upload_chunk_bytes = 262144;",
+           "COPY (SELECT repeat('x', 1000) FROM range(2000)) TO 'gdrive://x.csv' (HEADER false);"]
+    peer, _ = run_case(tools, name, until(lambda line, _: line.startswith("PUT")), token, big, ["Error"])
+    puts = [h for line, h in peer.seen if line.startswith("PUT")]
+    ranges = [h["content-range"] for h in puts]
+    check(f"{name}: the chunk once, then questions", len(ranges) > 1 and ranges[0] == "bytes 0-262143/*" and
+          set(ranges[1:]) == {"bytes */*"}, str(ranges))
+    check(f"{name}: no login on the session", not any("authorization" in h for h in puts), str(puts)[:300])
+    check(f"{name}: the session is cancelled", count(peer, "DELETE") == 1, str(peer.requests)[-600:])
+
+    # rows that may have been appended are not appended again
+    name = "Sheets append: reset while the answer is awaited"
+    peer, _ = run_case(tools, name, until(lambda line, _: ":append" in line), token,
+                       ["COPY (SELECT 1 a) TO 'gdrive://id:abc' (FORMAT sheet_range, RANGE 'Tab!A1', APPEND, "
+                        "HEADER false);"], ["NOT retried automatically"])
+    check(f"{name}: sent once", count(peer, ":append") == 1, str(peer.requests))
+
+    # Ctrl-C during an upload leaves no session behind
+    name = "large upload: Ctrl-C between two chunks"
+    slow = ["SET threads = 1;", "SET gdrive_upload_chunk_bytes = 262144;",
+            "COPY (SELECT repeat('x', 1000) FROM range(300000)) TO 'gdrive://x.csv' (HEADER false);"]
+    peer, _ = run_case(tools, name, until(lambda *_: False), token, slow, [], interrupt_after=1)
+    check(f"{name}: the session is cancelled", count(peer, "DELETE") == 1, str(peer.requests)[-600:])
 
 
 def main():
@@ -268,6 +382,7 @@ def main():
                  ["no response from the STS endpoint"], adc("federated"))
         run_case(tools, "impersonation: reset while the answer is awaited", "second", "", [read],
                  ["no response from the service-account impersonation endpoint"], adc("federated"))
+        writes(tools, token)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     if failures:
