@@ -490,14 +490,14 @@ def after_the_stop(tools, token):
     def sheet(line, headers):
         if sheet.slow and sheet.slow in line:
             sheet.slow = None
-            time.sleep(1.5)
+            time.sleep(5)
         if ":append" in line:
             sheet.rows += len(json.loads(headers[""])["values"])
             return "200 OK", {}, {"updates": {"updatedRange": f"Tab!A1:B{sheet.rows}"}}
         return other(line, headers)
     other = until(lambda *_: False)
     sheet.rows, sheet.slow = 0, None
-    limit = "SET max_execution_time = 1000;"  # a statement that runs out of time shows its error, Ctrl-C ends the CLI
+    limit = "SET max_execution_time = 4000;"  # a statement that runs out of time shows its error, Ctrl-C ends the CLI
     wide = "COPY (SELECT repeat('x', 30000) a FROM range(400)) TO 'gdrive://id:abc' (FORMAT sheet_range, RANGE 'Tab!A1'"
     for what, mode, at in [] if old else [("append", ", APPEND", ":append"), ("write", "", ":batchUpdate")]:  # 1.5 has no limit
         sheet.slow = at
