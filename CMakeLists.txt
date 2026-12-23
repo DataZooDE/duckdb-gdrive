@@ -65,7 +65,7 @@ add_subdirectory(duckdb-compat)
 include_directories(duckdb-compat/include)
 
 # ---------------------------------------------------------------------------
-# datazoo-http (D-11; before: datazoo-oauth2) -- the HTTP client and the logins
+# datazoo-http (D-2, D-11) -- the HTTP client and the logins
 # that our extensions share. See docs/design/datazoo-http-move.md.
 #
 # Pinned by commit, not tracked by branch: each consumer pins its own, so
@@ -75,6 +75,7 @@ include_directories(duckdb-compat/include)
 # ---------------------------------------------------------------------------
 if(NOT EMSCRIPTEN)
     set(DATAZOO_HTTP_TRANSPORT ON CACHE BOOL "" FORCE)
+    set(DATAZOO_OAUTH2_OLD_CLIENT OFF CACHE BOOL "" FORCE)
     add_subdirectory(datazoo-http)
 endif()
 

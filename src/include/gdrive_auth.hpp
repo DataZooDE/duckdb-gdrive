@@ -103,7 +103,9 @@ struct GDriveAuthContext {
 //! Throws (DuckDB-side) when no secret matches or a refresh fails. The
 //! message names the secret and what to do, and never contains token
 //! material (REQ-NF-03).
-GDriveAuthContext GetAuthContext(optional_ptr<FileOpener> opener, const std::string &path);
+//! `cleanup`: also when the query is already stopped, to remove what it left
+//! behind; then the token and the requests get 30 s of their own.
+GDriveAuthContext GetAuthContext(optional_ptr<FileOpener> opener, const std::string &path, bool cleanup = false);
 
 //! What to do when no gdrive secret applies -- one text for every function,
 //! leading with the argument-less default (D-10).
