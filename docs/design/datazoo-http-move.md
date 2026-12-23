@@ -119,6 +119,10 @@ today.
 | an upload between two chunks | ends; the session is cancelled at Google |
 | cleanup: `TryRemoveFile`, `RemoveFiles`, `CancelUpload`, and tokens for them | **not** cancelled by the query |
 
+**Found while doing it:** only `CancelUpload` needs that. DuckDB 2.0 leaves remote files of a failed `COPY` alone, and 1.5.6 skips the
+removal for output in several files; an unfinished upload publishes nothing. Removals therefore obey the query, so that Ctrl-C also
+ends a `SELECT remove_file(...)` over many files. The reasoning as planned:
+
 The last line is the main trap of the move. DuckDB removes the output of a failed `COPY` while the query is already interrupted. If the
 cleanup obeyed the same flag, half-written files would stay in Drive. Cleanup gets a deadline of its own instead (30 s in total).
 

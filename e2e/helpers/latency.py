@@ -16,7 +16,7 @@ correcting it needs all three endpoints measured, not one:
 ``alt=media``    the bytes, ranged
 
 **Warm keep-alive, deliberately.** A fresh TLS handshake per request would
-measure the handshake, and the extension holds a thread_local SSLClient
+measure the handshake, and the extension keeps its connections open
 precisely so it does not pay that. This uses one ``requests.Session`` for the
 same reason. The number we publish should be the one a running query sees.
 

@@ -91,9 +91,8 @@ DROP SECRET gd_refreshable;
 #
 #    What this does NOT prove: 16 threads rejected AT ONCE collapsing into one
 #    mint. DuckDB's glob lists the folder single-threaded first, so the 401
-#    and the refresh happen before any worker starts. That path (Refresh
-#    reusing a newer cached token under the mint lock) is covered by the pure
-#    DecideAfterRejection rule only.
+#    and the refresh happen before any worker starts. That path is covered by
+#    the tests of datazoo::oauth2::TokenStore only.
 # ---------------------------------------------------------------------------
 statement ok
 CREATE SECRET gd_threads (

@@ -395,12 +395,13 @@ separate `GDriveErrorKind`. Without that split the message sends people to
 audit Drive sharing for a problem entirely inside their token. Fix is
 `--scopes=openid,https://www.googleapis.com/auth/drive`.
 
-**Consuming `datazoo-http` has traps of its own.** (1) DuckDB 1.5
-removes the output of a failed or interrupted `COPY` while the query is still
-marked as interrupted (2.0 leaves remote files), and a file handle cancels its
-upload in the same state on both. A request that obeys that flag then leaves half a file in Drive:
-cleanup (`RemoveFile`, `TryRemoveFile`, `CancelUpload`) uses
-`GDriveQuery::ForCleanup`, which has a deadline instead. (2) A kept connection
+**Consuming `datazoo-http` has traps of its own.** (1) A file handle
+cancels its upload while the query is still marked as interrupted. A request
+that obeys that flag never goes out, so `CancelUpload` uses
+`GDriveQuery::ForCleanup`, which has a deadline instead. (DuckDB's own removal
+of a failed `COPY`'s files does not reach Drive: 2.0 leaves remote files alone,
+1.5.6 skips it for output in several files. An unfinished upload publishes
+nothing, so single files need none.) (2) A kept connection
 that turns out to be gone is replaced at once and the request sent again,
 outside the five attempts, for everything that may be repeated.
 `policy.observe` sees both sends, so counters, trace and `AttemptLog` do too.
@@ -554,8 +555,8 @@ before pushing a new source file.
 not standard C and is undefined behaviour on MSVC's CRT. This repo ships to
 glibc, musl, macOS and Windows, so plain `"w"` it is.
 
-**The two retry branches were not symmetric.** `ExecuteWithRetry`'s
-transport-failure path has a careful idempotency gate — a retried POST
+**The two retry branches were not symmetric.** The old retry loop's
+transport-failure path had a careful idempotency gate — a retried POST
 `files.create` manufactures an R-4 duplicate — but the HTTP-error path (5xx,
 429) had none until 2026-08-01. A 5xx is exactly as ambiguous as a dropped
 connection. It bit hardest on FOLDER creation, which unlike file creation
@@ -570,8 +571,8 @@ publishes under it (nothing exists under the id before the final chunk: 404).
 The same `409` comes back for the reserved id under a DIFFERENT name, so the
 409 policy is STRICT (user decision): it is adopted as "our earlier attempt
 landed" ONLY when an earlier attempt of the same call went unanswered
-(`DriveResponse::had_ambiguous_attempt`, set by `ExecuteWithRetry` on a
-re-sent transport failure or 5xx -- not a 429) AND `files.get` on the id shows
+(`DriveResponse::had_ambiguous_attempt`, from `AttemptLog`: a re-sent
+transport failure or 5xx -- not a 429, not a connection that never opened) AND `files.get` on the id shows
 our name and kind. A 409 `fileIdInUse` with no unanswered attempt is
 `CreateOutcome::ID_IN_USE`: a loud error naming the id, because a foreign use
 of a reserved id is a bug or a concurrent writer. A
@@ -666,18 +667,16 @@ foreign changes never cause, keep a fixed bound.
 to capture `access_token` at open, so a scan or an `ATTACH` living past the
 ~1 h token lifetime failed mid-way with 401. `GDriveAuthContext::tokens` is now
 a `GDriveTokenSource` (ported from duckdb-sharepoint): every request asks it
-for a token, it re-mints a minute before expiry, and `ExecuteWithRetry`
-answers a 401 with ONE `Refresh(rejected)` and one re-send (safe for POST too:
-a 401 is decided before Drive applies anything; the re-send is outside the
-kMaxAttempts budget). Mints are serialised per cache key (`MintLockFor`), and
-`Refresh` reuses a newer cached token if another thread already replaced the
-rejected one -- designed so N threads rejected at once mint once, but that
-race is proven only by the pure `DecideAfterRejection` rule: no live test can
-force it, because DuckDB makes the first request of every query (bind, glob
+for a token, it re-mints a minute before expiry, and a 401 gets ONE
+`Token(rejected)` and one re-send (safe for POST too: a 401 is decided before
+Drive applies anything; the re-send is outside the five attempts). Since the
+move to datazoo-http the store behind it is `datazoo::oauth2::TokenStore`: one
+request at a time per cache key, and a newer token is reused if another thread
+already replaced the rejected one. N threads rejected at once mint once; that
+race is proven only by the library's tests: no live test can force it, because DuckDB makes the first request of every query (bind, glob
 listing) single-threaded, so the refresh lands before any worker starts. A
 failed mint is remembered for 30 s and rethrown, so a revoked credential does
-not cost one token POST per Drive request. The rules are pure
-(`gdrive_token_policy.cpp`); `auth_refresh` and `token_request` in
+not cost one token POST per Drive request. `auth_refresh` and `token_request` in
 `gdrive_stats()` are the live proof. `gdrive_debug_token_max_age_seconds` is
 validated where it is read: negative is an error, and 1..60 is clamped to 61,
 because with a 60 s refresh margin any smaller cap makes every token stale on

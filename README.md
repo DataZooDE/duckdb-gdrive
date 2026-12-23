@@ -961,15 +961,15 @@ DuckDB's HTTP log has one entry per attempt, without headers and without the
 values in the address:
 
 ```sql
-CALL enable_logging('HTTP');
+CALL enable_logging('HTTP', storage = 'memory');
 SELECT * FROM 'gdrive://exports/a.csv';
 SELECT * FROM duckdb_logs_parsed('HTTP');
 ```
 
 Ctrl-C ends a read, or a pause before a retry, at once. A write that is on its
 way is waited for, so that you know whether it happened; an interrupted upload
-is cancelled at Google and publishes nothing. (Files that a `COPY` of several
-files had already finished stay, on DuckDB 2.0.)
+is cancelled at Google and publishes nothing. Files that a `COPY` into
+several files had already finished stay.
 
 Two environment variables, both **off** unless set. Neither is a DuckDB
 setting: they are read once at first use, so a flag cannot flip underneath a

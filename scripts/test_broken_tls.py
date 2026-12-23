@@ -241,7 +241,7 @@ def run_case(tools, name, kind, secret, statements, expect, env_extra=None, reac
     sql = "\n".join([f"LOAD '{ext}';", f"CREATE TEMPORARY SECRET g (TYPE gdrive{secret});", *statements,
                      "SELECT 'still here';", ""])
     started = time.monotonic()
-    p = subprocess.Popen([cli, "-unsigned", "-no-init", "-no-agent", "-csv"], stdin=subprocess.PIPE,
+    p = subprocess.Popen([cli, "-unsigned", "-no-init", "-csv"], stdin=subprocess.PIPE,
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, cwd=tmp)
     if interrupt_after is not None:
         def interrupt():
@@ -250,8 +250,6 @@ def run_case(tools, name, kind, secret, statements, expect, env_extra=None, reac
             time.sleep(interrupt_after)
             nonlocal started
             started = time.monotonic()
-            if callable(kind):
-                kind.interrupted = True
             p.send_signal(signal.SIGINT)
         threading.Thread(target=interrupt, daemon=True).start()
     try:
@@ -346,37 +344,6 @@ def writes(tools, token):
             "COPY (SELECT repeat('x', 1000) FROM range(300000)) TO 'gdrive://x.csv' (HEADER false);"]
     peer, _ = run_case(tools, name, until(lambda *_: False), token, slow, [], interrupt_after=1)
     check(f"{name}: the session is cancelled", count(peer, "DELETE") == 1, str(peer.requests)[-600:])
-
-
-def cleanup(tools, token):
-    """DuckDB 1.5 removes the files of an interrupted COPY while the query is still marked as interrupted. (2.0 leaves
-    remote files alone.)"""
-    if not subprocess.run([tools[0], "--version"], capture_output=True, text=True).stdout.startswith("v1."):
-        return
-    folder = {"id": "invented0folder000000000000000000", "name": "d", "mimeType": "application/vnd.google-apps.folder"}
-    lead = until(lambda *_: False)
-
-    def follow(line, headers):
-        method, target = line.split(" ")[:2]
-        if method == "POST" and target.startswith("/drive/v3/files?"):
-            follow.made = True
-            return "200 OK", {}, folder
-        if target.startswith("/drive/v3/files?"):
-            if "name%3D%27d%27" in target.replace("'", "%27"):
-                return "200 OK", {}, {"files": [folder] if follow.made else []}
-            return "200 OK", {}, {"files": [{"id": ID, "name": "x", "mimeType": "text/csv", "size": "1"}]
-                                  if follow.interrupted else []}
-        if "uploadType=multipart" in target or method == "PATCH":
-            return "200 OK", {}, {"id": ID, "name": "x", "mimeType": "text/csv", "size": "1"}
-        return lead(line, headers)
-    follow.made = follow.interrupted = False
-    name = "Ctrl-C after some files of a COPY are written"
-    peer, _ = run_case(tools, name, follow, token,
-                       ["SET threads = 1;", "COPY (SELECT repeat('x', 1000) FROM range(3000000)) TO 'gdrive://d' "
-                        "(FORMAT csv, FILE_SIZE_BYTES '2MB');"], [], interrupt_after=1)
-    written = sum("uploadType=multipart" in line for line in peer.requests)
-    trashed = sum(line.startswith("PATCH") for line in peer.requests)
-    check(f"{name}: they are removed", written > 1 and trashed >= written - 1, f"{written} written, {trashed} trashed")
 
 
 def ends_at_once(tools, token, files, account, adc):
@@ -505,7 +472,6 @@ def main():
         run_case(tools, "impersonation: reset while the answer is awaited", "second", "", [read],
                  ["no response from the service-account impersonation endpoint"], adc("federated"))
         writes(tools, token)
-        cleanup(tools, token)
         ends_at_once(tools, token, files, account, adc)
         external_access(tools, token, account)
         sign_in(tools)

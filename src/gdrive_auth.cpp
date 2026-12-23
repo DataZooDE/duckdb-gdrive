@@ -291,15 +291,18 @@ std::string Describe(const oauth2::LoginError &e, const std::string &endpoint, c
 		return "no response from the " + endpoint + " (" + url + "); check network connectivity. " + e.what();
 	}
 	if (e.status < 300) {
+		if (endpoint == "STS endpoint") {
+			return "the STS response contained no access_token";
+		}
 		// Google answers an assertion whose scope is not a real one ('drive', a
 		// typo) with 200 and no access_token -- not with invalid_scope.
-		return "the " + endpoint + " response did not contain an access_token -- check that DRIVE_SCOPE is a valid "
-		       "OAuth scope, e.g. 'https://www.googleapis.com/auth/drive'";
+		return endpoint + " response did not contain an access_token -- check that DRIVE_SCOPE is a valid OAuth "
+		       "scope, e.g. 'https://www.googleapis.com/auth/drive'";
 	}
 	// BOTH fields when there are both: Google's prose alone is often useless --
 	// a malformed refresh token yields the literal description "Bad Request".
 	const auto detail = e.error.Text();
-	return "the " + endpoint + " returned HTTP " + std::to_string(e.status) + (detail.empty() ? "" : ": " + detail);
+	return endpoint + " returned HTTP " + std::to_string(e.status) + (detail.empty() ? "" : ": " + detail);
 }
 
 [[noreturn]] void Fail(const std::string &text) {
@@ -319,7 +322,7 @@ oauth2::TokenAnswer AskForToken(const std::string &prefix, const std::string &en
 			throw;
 		}
 		throw oauth2::LoginError(
-		    e.problem, prefix + Describe(e, endpoint, provider.token_url) + (hint && e.status ? hint(e) : std::string()),
+		    e.problem, prefix + Describe(e, endpoint, provider.token_url) + (hint && e.status >= 300 ? hint(e) : std::string()),
 		    e.error, e.status);
 	} catch (const std::invalid_argument &e) {
 		Fail(prefix + "the address of the " + endpoint + " cannot be used: " + e.what());
@@ -995,11 +998,8 @@ GDriveAuthContext BuildContextFromConfig(const GDriveQuery &query, const KeyValu
 
 } // namespace
 
-GDriveAuthContext GetAuthContext(optional_ptr<FileOpener> opener, const std::string &path, bool cleanup) {
-	GDriveQuery query(opener);
-	if (cleanup && query.Stopped()) {
-		query = query.ForCleanup(std::chrono::seconds(30));
-	}
+GDriveAuthContext GetAuthContext(optional_ptr<FileOpener> opener, const std::string &path) {
+	const GDriveQuery query(opener);
 	// Through the opener, not a ClientContext: DuckDB opens an ATTACHed
 	// database file with a database-level opener that has no client
 	// connection, and secrets and settings are still reachable through it.

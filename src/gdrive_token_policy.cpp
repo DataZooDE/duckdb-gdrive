@@ -1,6 +1,8 @@
 // See gdrive_token_policy.hpp. PURE.
 #include "gdrive_token_policy.hpp"
 
+#include <cstdint>
+
 namespace duckdb {
 namespace gdrive {
 

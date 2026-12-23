@@ -32,8 +32,7 @@ include_directories(src/include)
 add_compile_definitions(PICOJSON_USE_INT64)
 
 # DuckDB ships cpp-httplib (namespace `duckdb_httplib_openssl`) under its
-# third_party tree. Use it directly rather than adding a separate vcpkg dep --
-# same choice as ../erpl-web and ../quack-oauth. Pure-logic targets (the
+# third_party tree. Only the telemetry and datazoo-http's transport use it. Pure-logic targets (the
 # Catch2 binary) deliberately do NOT get this include path: if a "pure"
 # source ever needs it, that source is not pure and belongs in DUCKDB_SOURCES.
 include_directories(./duckdb/third_party/httplib)

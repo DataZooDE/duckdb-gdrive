@@ -1642,8 +1642,7 @@ void GDriveFileSystem::RemoveFile(const string &filename_in, optional_ptr<FileOp
 		throw IOException("gdrive: %s", parsed.error);
 	}
 	RefuseVersion(parsed.uri, "remove");
-	// DuckDB 1.5 removes the output of an interrupted COPY.
-	auto auth = GetAuthContext(context, filename, /*cleanup=*/true);
+	auto auth = GetAuthContext(context, filename);
 	auto client = CreateGDriveClient(auth);
 	bool permanent = GetBoolSetting(opener, "gdrive_permanent_delete", false);
 	MutateRemoveFile(*client, cache, auth, parsed.uri, permanent);
@@ -1670,7 +1669,7 @@ bool GDriveFileSystem::TryRemoveFile(const string &filename, optional_ptr<FileOp
 	if (!parsed.ok || !HasAnyGDriveSecret(context)) {
 		return false;
 	}
-	auto auth = GetAuthContext(context, path, /*cleanup=*/true);
+	auto auth = GetAuthContext(context, path);
 	auto client = CreateGDriveClient(auth);
 	DriveFileMeta meta;
 	if (!TryResolvePath(cache, *client, auth, parsed.uri, meta) || meta.IsFolder() || meta.IsNativeGoogleFormat()) {

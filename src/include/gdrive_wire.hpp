@@ -57,9 +57,9 @@ public:
 	GDriveQuery() = default;
 	explicit GDriveQuery(optional_ptr<FileOpener> opener);
 
-	//! For requests that clean up after a query: DuckDB removes the output of an
-	//! interrupted COPY while the query is still marked as interrupted. They must
-	//! go out all the same, but end after `time`.
+	//! For the cancel of an upload: a file handle sends it while the query that
+	//! wrote is already marked as interrupted. It must go out all the same, but
+	//! end after `time`.
 	GDriveQuery ForCleanup(std::chrono::seconds time) const;
 
 	bool Stopped() const;

@@ -29,7 +29,7 @@ can remove, so it is the floor that request-count reduction has to amortise.
 
 COLD vs WARM. Every shape is measured twice: on a new connection (paying dns,
 tcp and tls) and on a reused one (where those are zero by construction). The
-extension holds a thread_local keep-alive connection, so warm is what a running
+extension keeps its connections open, so warm is what a running
 query sees -- but publishing only the warm number hides how much the first
 request of a query costs, which is exactly what a cold Parquet scan is made of.
 
@@ -157,7 +157,7 @@ def measure(ctx, token: str, path: str, extra: dict | None, repeats: int) -> dic
 
     Cold: a fresh connection per sample, so dns/tcp/tls are real.
     Warm: one connection, one untimed priming request, then `repeats` more --
-    which is what the extension's thread_local client does after its first
+    which is what the extension's connection pool does after its first
     call.
     """
     cold = []
