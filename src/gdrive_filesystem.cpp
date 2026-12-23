@@ -124,7 +124,7 @@ std::string GetStringSetting(optional_ptr<FileOpener> opener, const std::string 
 }
 
 // Secrets and settings resolve through the opener, which works for a client
-// connection AND for the database-level opener DuckDB uses when it opens an
+// connection AND for the database-level opener DuckDB 1.5 uses when it opens an
 // ATTACHed database file (which has no ClientContext).
 //! DuckDB asks this for what goes through its file system (enable_external_access,
 //! allowed_directories, allowed_paths); the functions of this extension that
@@ -535,7 +535,7 @@ bool TryResolvePath(GDrivePathCache &cache, GDriveClient &client, const GDriveAu
 			                                 // trashed content without a word.
 			                                 return !fresh.trashed;
 		                                 },
-		                                 out);
+		                                 out, [&] { auth.query.Check(); });
 	}
 
 	std::string parent_id = RootFolderFor(auth);
@@ -938,6 +938,7 @@ unique_ptr<FileHandle> GDriveFileSystem::OpenFile(const string &path_in, FileOpe
 		placeholder.id = existing_id;
 		placeholder.name = name;
 		auto handle = make_uniq<GDriveFileHandleImpl>(*this, path, flags, placeholder, auth);
+		handle->auth_context.query = GDriveQuery(opener, flags);
 		handle->is_write = true;
 		handle->write_parent_id = parent_id;
 		handle->write_name = name;
@@ -1037,7 +1038,7 @@ unique_ptr<FileHandle> GDriveFileSystem::OpenFile(const string &path_in, FileOpe
 			}
 			// Trashed since the path was cached: as dead as a deleted id.
 			return !fresh.trashed;
-		}, refreshed);
+		}, refreshed, [&] { auth.query.Check(); });
 
 		if (found) {
 			meta = refreshed;
@@ -1108,6 +1109,7 @@ unique_ptr<FileHandle> GDriveFileSystem::OpenFile(const string &path_in, FileOpe
 	}
 
 	auto handle = make_uniq<GDriveFileHandleImpl>(*this, path, flags, meta, auth);
+	handle->auth_context.query = GDriveQuery(opener, flags);
 	handle->version = parsed.uri.version;
 	handle->block_size = static_cast<idx_t>(GetUBigIntSetting(opener, "gdrive_block_size_bytes", 16ULL * 1024 * 1024));
 	blocks.SetCapacity(static_cast<idx_t>(GetUBigIntSetting(opener, "gdrive_block_cache_bytes", 256ULL * 1024 * 1024)));
@@ -1330,7 +1332,8 @@ void GDriveFileSystem::ReadViaBlockCache(GDriveFileHandle &base, void *buffer, i
 				    } else {
 					    out = std::move(r.body);
 				    }
-			    });
+			    },
+			    [&] { h.auth_context.query.Check(); });
 			idx_t within = pos - block_start;
 			if (within >= block->size()) {
 				throw IOException("gdrive: short read on '%s': block %llu ended at %llu, wanted offset %llu", h.path,

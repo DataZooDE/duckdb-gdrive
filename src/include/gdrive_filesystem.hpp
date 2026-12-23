@@ -144,9 +144,11 @@ public:
 	//! reappearing at the moment of a cold start.
 	//!
 	//! `fetch` returns false for "no such file" (which is NOT cached -- a
-	//! later create must be visible) and throws for anything else.
+	//! later create must be visible) and throws for anything else. `check` as
+	//! for GDriveBlockCache::GetBlock.
 	bool GetOrFetchMetadata(const CacheKey &identity, const std::string &file_id,
-	                        const std::function<bool(DriveFileMeta &)> &fetch, DriveFileMeta &out);
+	                        const std::function<bool(DriveFileMeta &)> &fetch, DriveFileMeta &out,
+	                        const std::function<void()> &check);
 	void Clear();
 	idx_t Size();
 

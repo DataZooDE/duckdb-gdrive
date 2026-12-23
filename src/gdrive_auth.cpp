@@ -1006,8 +1006,11 @@ GDriveAuthContext BuildContextFromConfig(const GDriveQuery &query, const KeyValu
 } // namespace
 
 GDriveAuthContext GetAuthContext(optional_ptr<FileOpener> opener, const std::string &path) {
-	const GDriveQuery query(opener);
-	// Through the opener, not a ClientContext: DuckDB opens an ATTACHed
+	return GetAuthContext(opener, path, GDriveQuery(opener));
+}
+
+GDriveAuthContext GetAuthContext(optional_ptr<FileOpener> opener, const std::string &path, const GDriveQuery &query) {
+	// Through the opener, not a ClientContext: DuckDB 1.5 opens an ATTACHed
 	// database file with a database-level opener that has no client
 	// connection, and secrets and settings are still reachable through it.
 	auto secret_manager = FileOpener::TryGetSecretManager(opener);

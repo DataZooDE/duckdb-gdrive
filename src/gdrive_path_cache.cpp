@@ -163,8 +163,14 @@ void GDrivePathCache::BeginQuery(idx_t generation) {
 	}
 }
 
+namespace {
+//! What the waiters get when the query that fetches is stopped.
+struct FetcherStopped {};
+} // namespace
+
 bool GDrivePathCache::GetOrFetchMetadata(const CacheKey &identity, const std::string &file_id,
-                                          const std::function<bool(DriveFileMeta &)> &fetch, DriveFileMeta &out) {
+                                          const std::function<bool(DriveFileMeta &)> &fetch, DriveFileMeta &out,
+                                          const std::function<void()> &check) {
 	const std::string key = MetadataKey(identity, file_id);
 
 	std::shared_future<shared_ptr<const DriveFileMeta>> future;
@@ -224,12 +230,22 @@ bool GDrivePathCache::GetOrFetchMetadata(const CacheKey &identity, const std::st
 				lock_guard<mutex> guard(lock);
 				metadata_entries.erase(key);
 			}
-			promise.set_exception(std::current_exception());
+			try {
+				check();
+				promise.set_exception(std::current_exception());
+			} catch (...) {
+				promise.set_exception(std::make_exception_ptr(FetcherStopped()));
+			}
 			throw;
 		}
 	}
 
-	auto got = future.get();
+	shared_ptr<const DriveFileMeta> got;
+	try {
+		got = GDriveBlockCache::Await(future, check);
+	} catch (const FetcherStopped &) {
+		return GetOrFetchMetadata(identity, file_id, fetch, out, check);
+	}
 	if (!got) {
 		return false;
 	}

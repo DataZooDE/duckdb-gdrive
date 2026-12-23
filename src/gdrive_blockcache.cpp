@@ -57,7 +57,8 @@ void GDriveBlockCache::EvictLocked() {
 
 std::shared_ptr<const std::string> GDriveBlockCache::GetBlock(const std::string &key, uint64_t block_index,
                                                               uint64_t block_size, uint64_t file_size,
-                                                              const Fetch &fetch) {
+                                                              const Fetch &fetch,
+                                                              const std::function<void()> &check) {
 	std::string full_key = key;
 	full_key += '\x1f';
 	full_key += std::to_string(block_size);
@@ -119,12 +120,18 @@ std::shared_ptr<const std::string> GDriveBlockCache::GetBlock(const std::string 
 					blocks.erase(it);
 				}
 			}
-			promise.set_exception(std::current_exception());
+			try {
+				check();
+				promise.set_exception(std::current_exception());
+			} catch (...) {
+				promise.set_value(nullptr); // stopped, which says nothing about the block
+			}
 			throw;
 		}
 	}
 
-	return future.get();
+	auto block = Await(future, check);
+	return block ? block : GetBlock(key, block_index, block_size, file_size, fetch, check);
 }
 
 } // namespace gdrive

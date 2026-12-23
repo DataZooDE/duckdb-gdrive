@@ -497,6 +497,95 @@ def log(tools, files):
     check(f"{name}: there was a login to hide", any("authorization" in h for _, h in peer.seen))
 
 
+def prepared(tools, token):
+    """enable_external_access is switched off after PREPARE. What was read then may be shown, but nothing is sent."""
+    kept = Remembers()
+    kept.add("x.csv")
+    for call in ["search_gdrive('x')", "gdrive_drives()", "read_gdrive_files('gdrive://*.csv')",
+                 "gdrive_permissions('gdrive://x.csv')", "gdrive_versions('gdrive://x.csv')", "gdrive_changes('gdrive://x.csv')",
+                 "read_sheet_range('gdrive://id:abc', 'Tab!A1:B2')", "read_text('gdrive://x.csv')"]:
+        sent = []
+        for run in [[], [f"EXECUTE q;"]]:
+            peer, _ = run_case(tools, f"prepared before the switch: {call}{', executed' if run else ''}", kept, token,
+                               [f"PREPARE q AS SELECT * FROM {call};", "SET enable_external_access = false;", *run], [])
+            sent.append(len(peer.requests))
+        check(f"prepared before the switch: {call} sends nothing more", sent[0] == sent[1], str(sent))
+
+
+def attached(tools, token):
+    """A database file on Drive is read by every connection. The one that attached it can fail, or go on to something
+    else, without the others noticing. Two connections need DuckDB's test program, from the build of the extension."""
+    cli, ext, files, tmp = tools
+    program = os.path.join(os.path.dirname(ext), "../../test/unittest")
+    if not os.path.exists(program):
+        print(f"SKIP attached database: no {program}")
+        return
+    made = os.path.join(tmp, "made.duckdb")
+    subprocess.run([cli, "-no-init", made, "CREATE TABLE t AS SELECT range i, md5(range::VARCHAR) s FROM range(200000);"],
+                   check=True, capture_output=True, env={"HOME": tmp, "PATH": os.environ.get("PATH", "/usr/bin")})
+    with open(made, "rb") as f:
+        data = f.read()
+
+    def follow(line, headers):
+        if "alt=media" in line:
+            first, last = (int(x) for x in headers["range"][6:].split("-"))
+            piece = data[first:last + 1]
+            return "206 Partial Content", {"Content-Range": f"bytes {first}-{first + len(piece) - 1}/{len(data)}"}, piece
+        if ".wal" in line:
+            return "404 Not Found", {}, {"error": {"code": 404, "errors": [{"reason": "notFound"}]}}
+        return "200 OK", {}, {"id": "abc", "name": "a.duckdb", "mimeType": "application/octet-stream",
+                              "size": str(len(data)), "headRevisionId": "1"}
+    os.makedirs(os.path.join(tmp, "test/sql"))
+    with open(os.path.join(tmp, "test/sql/attached.test"), "w") as f:
+        f.write(f"""# name: test/sql/attached.test
+# group: [sql]
+
+require gdrive
+
+statement ok one
+CREATE TEMPORARY SECRET g (TYPE gdrive{token});
+
+statement ok one
+SET GLOBAL gdrive_block_size_bytes = 0;
+
+statement ok one
+SET GLOBAL enable_external_file_cache = false;
+
+statement ok one
+CALL enable_logging('HTTP', storage = 'memory');
+
+statement ok one
+ATTACH 'gdrive://id:abc' AS z (READ_ONLY);
+
+statement ok one
+CALL truncate_duckdb_logs();
+
+statement error one
+SELECT count(*) FROM range(10000000000) t(i) WHERE hash(i) = 1 OR (i = 500000 AND error('boom') IS NULL);
+----
+boom
+
+query I two
+SELECT sum(length(s)) FROM z.t;
+----
+6400000
+
+query I two
+SELECT count(*) > 0 FROM duckdb_logs WHERE type = 'HTTP';
+----
+true
+""")
+    peer = Peer(files, follow)
+    env = {"PATH": os.environ.get("PATH", "/usr/bin"), "HOME": tmp, "LD_PRELOAD": files["shim"],
+           "GDRIVE_TLS_TEST_PORT": str(peer.port), "SSL_CERT_FILE": files["cert"], "DATAZOO_DISABLE_TELEMETRY": "1"}
+    done = subprocess.run([program, "--test-dir", tmp, "test/sql/attached.test"], capture_output=True, text=True, env=env,
+                          timeout=120)
+    peer.close()
+    out = done.stdout + done.stderr
+    check("attached database: a failed statement of one connection does not stop another",
+          done.returncode == 0 and "All tests passed" in out, out[-1500:])
+
+
 def ends_at_once(tools, token, files, account, adc):
     """What must not wait for, or not even reach, a server that says nothing."""
     read = "SELECT * FROM read_text('gdrive://id:abc');"
@@ -628,8 +717,10 @@ def main():
         writes(tools, token)
         tokens(tools, files, tmp)
         log(tools, files)
+        attached(tools, token)
         ends_at_once(tools, token, files, account, adc)
         external_access(tools, token, account)
+        prepared(tools, token)
         sign_in(tools)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

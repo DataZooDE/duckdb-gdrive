@@ -104,6 +104,8 @@ struct GDriveAuthContext {
 //! message names the secret and what to do, and never contains token
 //! material (REQ-NF-03).
 GDriveAuthContext GetAuthContext(optional_ptr<FileOpener> opener, const std::string &path);
+//! For another query than the opener's, see GDriveQuery::ToTheEnd.
+GDriveAuthContext GetAuthContext(optional_ptr<FileOpener> opener, const std::string &path, const GDriveQuery &query);
 
 //! What to do when no gdrive secret applies -- one text for every function,
 //! leading with the argument-less default (D-10).

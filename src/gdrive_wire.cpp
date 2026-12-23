@@ -10,10 +10,14 @@
 #include "duckdb/common/file_opener.hpp"
 #include "duckdb/logging/logger.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/client_context_state.hpp"
+#include "duckdb/main/database.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <mutex>
+#include <set>
 #include <thread>
 #ifndef _WIN32
 #include <pthread.h>
@@ -45,9 +49,36 @@ http::ConnectionPool::Limits PoolLimits() {
 	return limits;
 }
 
+//! How long a stopped query goes on for what must be finished.
+constexpr int64_t kGraceMs = 30000;
+
+int64_t NowMs() {
+	return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+	    .count();
+}
+
+//! What this extension remembers about the query that a connection runs.
+struct QueryState : public ClientContextState {
+	//! Since when the stopped query waits for a sign of life from Google; 0: not
+	//! stopped, as far as anyone noticed.
+	std::atomic<int64_t> silent_since {0};
+	std::mutex lock;
+	std::set<std::string> published;
+
+	void QueryBegin(ClientContext &) override {
+		silent_since = 0;
+		std::lock_guard<std::mutex> guard(lock);
+		published.clear();
+	}
+	static shared_ptr<QueryState> Of(ClientContext &context) {
+		return context.registered_state->GetOrCreate<QueryState>("gdrive_query");
+	}
+};
+
 } // namespace
 
-GDriveWire::GDriveWire() : transport(new http::HttplibTransport(Config())), pool(PoolLimits()) {
+GDriveWire::GDriveWire()
+    : transport(new http::HttplibTransport(Config())), pool(PoolLimits()), governors(kRequestsAtATime) {
 }
 
 GDriveWire &GDriveWire::Get() {
@@ -66,20 +97,43 @@ GDriveWire &GDriveWire::Get() {
 }
 
 http::ExchangeParts GDriveWire::PartsFor(const http::Origin &origin, const std::string &login) {
-	std::lock_guard<std::mutex> guard(lock);
-	auto &governor = governors[origin.Base() + " " + login];
-	if (!governor) {
-		governor.reset(new http::SharedGovernor());
-		governor->governor.AddScan(kRequestsAtATime);
-	}
-	return {*transport, pool, *governor, http::Clock::System()};
+	return {*transport, pool, governors.Of(origin, login), http::Clock::System()};
 }
 
-GDriveQuery::GDriveQuery(optional_ptr<FileOpener> opener) {
-	auto client = FileOpener::TryGetClientContext(opener);
-	if (client) {
-		context = client->shared_from_this();
+GDriveQuery::GDriveQuery(optional_ptr<FileOpener> opener) : GDriveQuery(opener, FileOpenFlags()) {
+}
+
+GDriveQuery::GDriveQuery(optional_ptr<FileOpener> opener, FileOpenFlags flags)
+    : context(http::OwningQuery(opener, flags)) {
+	auto database = FileOpener::TryGetDatabase(opener);
+	if (database) {
+		db = database->shared_from_this();
 	}
+}
+
+GDriveQuery GDriveQuery::ToTheEnd() const {
+	auto out = *this;
+	out.to_the_end = true;
+	return out;
+}
+
+void GDriveQuery::Publishes(const std::string &path) const {
+	auto client = context.lock();
+	if (client) {
+		auto state = QueryState::Of(*client);
+		std::lock_guard<std::mutex> guard(state->lock);
+		state->published.insert(path);
+	}
+}
+
+bool GDriveQuery::Published(const std::string &path) const {
+	auto client = context.lock();
+	if (!client) {
+		return false;
+	}
+	auto state = QueryState::Of(*client);
+	std::lock_guard<std::mutex> guard(state->lock);
+	return state->published.count(path) > 0;
 }
 
 GDriveQuery GDriveQuery::ForCleanup(std::chrono::seconds time) const {
@@ -91,12 +145,21 @@ GDriveQuery GDriveQuery::ForCleanup(std::chrono::seconds time) const {
 
 bool GDriveQuery::Stopped() const {
 	auto client = stoppable ? context.lock() : nullptr;
-	return client && http::QueryCanceller(*client).Stopped();
+	if (!client || !http::QueryCanceller(*client).Stopped()) {
+		return false;
+	}
+	if (!to_the_end) {
+		return true;
+	}
+	auto state = QueryState::Of(*client);
+	const auto now = NowMs();
+	int64_t since = 0;
+	return !state->silent_since.compare_exchange_strong(since, now) && now - since > kGraceMs;
 }
 
 void GDriveQuery::Check() const {
-	auto client = stoppable ? context.lock() : nullptr;
-	if (client) {
+	auto client = context.lock();
+	if (client && Stopped()) {
 		http::QueryCanceller(*client).Check();
 	}
 }
@@ -126,7 +189,16 @@ void GDriveQuery::Wait(std::chrono::milliseconds time) const {
 void GDriveQuery::Log(const http::Request &request, const http::Attempt &attempt) const {
 	auto client = context.lock();
 	if (client) {
+		auto state = QueryState::Of(*client);
+		if (attempt.Answered() && state->silent_since) {
+			state->silent_since = NowMs();
+		}
 		http::LogAttempt(Logger::Get(*client), &GDriveWire::Get().redactor, request, attempt);
+		return;
+	}
+	auto database = db.lock();
+	if (database) {
+		http::LogAttempt(Logger::Get(*database), &GDriveWire::Get().redactor, request, attempt);
 	}
 }
 
