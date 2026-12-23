@@ -148,7 +148,8 @@ int64_t NowUnix() {
 //! Asks an endpoint for a token. Throws oauth2::LoginError with the text for
 //! the user, which names the secret and never contains a token, a client secret
 //! or key material (REQ-NF-03).
-using MintFn = std::function<oauth2::TokenAnswer(const http::Canceller &)>;
+//! The first argument is the login the token is for (GDriveTokenSource::Identity).
+using MintFn = std::function<oauth2::TokenAnswer(const std::string &, const http::Canceller &)>;
 
 // ---------------------------------------------------------------------------
 // Token sources (GDriveTokenSource, gdrive_auth.hpp).
@@ -157,7 +158,8 @@ using MintFn = std::function<oauth2::TokenAnswer(const http::Canceller &)>;
 //! What the store calls for the next token of a login.
 class MintGrant : public oauth2::Grant {
 public:
-	MintGrant(MintFn mint_p, std::string pasted_p) : mint(std::move(mint_p)), pasted(std::move(pasted_p)) {
+	MintGrant(std::string login_p, MintFn mint_p, std::string pasted_p)
+	    : login(std::move(login_p)), mint(std::move(mint_p)), pasted(std::move(pasted_p)) {
 	}
 	Result Fetch(const std::string &marker, const http::Canceller &canceller) override {
 		Result out;
@@ -167,7 +169,7 @@ public:
 			throw oauth2::LoginError(oauth2::LoginProblem::NEEDS_LOGIN, "there is nothing to get an access token with");
 		} else {
 			IncrementGlobalTokenRequest();
-			out.tokens = mint(canceller);
+			out.tokens = mint(login, canceller);
 		}
 		// Kept by the store and handed back next time: a pasted token that has
 		// had its turn is not used again.
@@ -176,6 +178,7 @@ public:
 	}
 
 private:
+	std::string login;
 	MintFn mint;
 	std::string pasted;
 };
@@ -188,7 +191,7 @@ public:
 	//! `pasted`: an ACCESS_TOKEN from the secret, used first and replaced by a
 	//! minted one once Drive rejects it.
 	StoredTokenSource(std::string key_p, MintFn mint, int64_t max_age_seconds, const std::string &pasted = "")
-	    : key(std::move(key_p)), can_mint(static_cast<bool>(mint)), grant(std::move(mint), pasted) {
+	    : key(std::move(key_p)), can_mint(static_cast<bool>(mint)), grant(key, std::move(mint), pasted) {
 		reuse.failure = kMintFailureBackoff;
 		if (max_age_seconds > 0) {
 			reuse.age = std::chrono::seconds(max_age_seconds - kTokenRefreshSlackSeconds);
@@ -261,9 +264,9 @@ void RequireToken(GDriveTokenSource &tokens, const GDriveQuery &query) {
 // Token requests. datazoo::oauth2 sends them; what is Google's own is here.
 // ---------------------------------------------------------------------------
 
-oauth2::TokenAccess AccessTo(const std::string &url) {
+oauth2::TokenAccess AccessTo(const std::string &url, const std::string &login) {
 	auto &wire = GDriveWire::Get();
-	oauth2::TokenAccess access {wire.PartsFor(http::ParseUrl(url).origin, std::string()), &wire.redactor, kTokenTimeout,
+	oauth2::TokenAccess access {wire.PartsFor(http::ParseUrl(url).origin, login), &wire.redactor, kTokenTimeout,
 	                            GooglePolicy(), std::string()};
 	access.policy.judge = [](const http::Attempt &a) {
 		// A 401 is about the credential in the request, so asking again is no use.
@@ -311,12 +314,13 @@ std::string Describe(const oauth2::LoginError &e, const std::string &endpoint, c
 
 //! One token request that may be sent again. `prefix`: the secret and what was
 //! being done; `hint`: more advice for an answer, or empty.
-oauth2::TokenAnswer AskForToken(const std::string &prefix, const std::string &endpoint, const oauth2::Provider &provider,
-                                const oauth2::Client &client, const oauth2::Params &grant,
-                                const http::Canceller &canceller,
+oauth2::TokenAnswer AskForToken(const std::string &login, const std::string &prefix, const std::string &endpoint,
+                                const oauth2::Provider &provider, const oauth2::Client &client,
+                                const oauth2::Params &grant, const http::Canceller &canceller,
                                 const std::function<std::string(const oauth2::LoginError &)> &hint = nullptr) {
 	try {
-		return oauth2::RequestToken(AccessTo(provider.token_url), provider, client, grant, http::Repeat::SAFE, canceller);
+		return oauth2::RequestToken(AccessTo(provider.token_url, login), provider, client, grant, http::Repeat::SAFE,
+		                            canceller);
 	} catch (const oauth2::LoginError &e) {
 		if (e.problem == oauth2::LoginProblem::CANCELLED) {
 			throw;
@@ -334,11 +338,11 @@ oauth2::TokenAnswer AskForToken(const std::string &prefix, const std::string &en
 //! not replace the refresh token, so the request may be sent again.
 MintFn RefreshGrantMint(const std::string &client_id, const std::string &client_secret, const std::string &refresh_token,
                         const std::string &prefix, const std::string &advice = "") {
-	return [=](const http::Canceller &canceller) {
+	return [=](const std::string &login, const http::Canceller &canceller) {
 		oauth2::Client client;
 		client.id = client_id;
 		client.secret = client_secret;
-		return AskForToken(prefix, "Google token endpoint", GoogleProvider(GOOGLE_TOKEN_URL), client,
+		return AskForToken(login, prefix, "Google token endpoint", GoogleProvider(GOOGLE_TOKEN_URL), client,
 		                   {{"grant_type", "refresh_token"}, {"refresh_token", refresh_token}}, canceller,
 		                   [&](const oauth2::LoginError &e) {
 			                   // The one every long-lived deployment eventually meets. CLAUDE.md
@@ -356,7 +360,7 @@ MintFn RefreshGrantMint(const std::string &client_id, const std::string &client_
 
 //! RFC 7523: an assertion signed with the service account's key.
 MintFn ServiceAccountMint(const ServiceAccountKey &key, const std::string &scope, const std::string &prefix) {
-	return [=](const http::Canceller &canceller) {
+	return [=](const std::string &login, const http::Canceller &canceller) {
 		std::string error;
 		const auto assertion = SignedAssertion(key, scope, NowUnix(), error);
 		if (assertion.empty()) {
@@ -364,7 +368,7 @@ MintFn ServiceAccountMint(const ServiceAccountKey &key, const std::string &scope
 		}
 		auto provider = GoogleProvider(key.token_uri.empty() ? std::string(GOOGLE_TOKEN_URL) : key.token_uri);
 		provider.client_authentication = oauth2::ClientAuthentication::ABSENT;
-		return AskForToken(prefix, "Google token endpoint", provider, oauth2::Client(),
+		return AskForToken(login, prefix, "Google token endpoint", provider, oauth2::Client(),
 		                   {{"grant_type", JWT_BEARER_GRANT}, {"assertion", assertion}}, canceller);
 	};
 }
@@ -401,7 +405,8 @@ private:
 //! token is rotated under the process (hourly), so a value captured when the
 //! secret was created works until it silently does not.
 oauth2::TokenAnswer ExchangeExternalAccountToken(const AdcExternalAccount &ext, const std::string &scope,
-                                                 const std::string &prefix, const http::Canceller &canceller) {
+                                                 const std::string &prefix, const std::string &login,
+                                                 const http::Canceller &canceller) {
 	// The platform writes this; a missing file means the pod is not configured
 	// for federation, which is worth saying plainly rather than as an STS 400.
 	std::string subject_token, why;
@@ -427,7 +432,7 @@ oauth2::TokenAnswer ExchangeExternalAccountToken(const AdcExternalAccount &ext, 
 	auto provider = GoogleProvider(ext.token_url);
 	provider.client_authentication = oauth2::ClientAuthentication::ABSENT;
 	const auto federated = AskForToken(
-	    prefix, "STS endpoint", provider, oauth2::Client(),
+	    login, prefix, "STS endpoint", provider, oauth2::Client(),
 	    {{"grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"},
 	     {"audience", ext.audience},
 	     // cloud-platform, NOT the Drive scope: a federated token may only carry
@@ -462,9 +467,9 @@ oauth2::TokenAnswer ExchangeExternalAccountToken(const AdcExternalAccount &ext, 
 	request.repeat = http::Repeat::SAFE; // a second token does no harm
 	auto sending = canceller;
 	sending.deadline = std::min(sending.deadline, std::chrono::steady_clock::now() + kTokenTimeout);
-	OnceLogin login(target.origin, federated.access_token);
-	const auto access = AccessTo(url);
-	const auto answer = http::Exchange(access.parts, std::move(request), sending, access.policy, &login).Run().attempt;
+	OnceLogin federated_login(target.origin, federated.access_token);
+	const auto access = AccessTo(url, login);
+	const auto answer = http::Exchange(access.parts, std::move(request), sending, access.policy, &federated_login).Run().attempt;
 	if (answer.failure == http::Failure::CANCELLED) {
 		throw oauth2::LoginError(oauth2::LoginProblem::CANCELLED, "cancelled");
 	}
@@ -694,8 +699,8 @@ GDriveAuthContext BuildContextFromCredentialChain(const GDriveQuery &query, opti
 		// exchange, so its hourly rotation is picked up.
 		mint = [ext = parsed.external_account, scope,
 		        prefix = about + "obtain an access token from the workload-identity credentials at '" + adc_path +
-		                 "': "](const http::Canceller &canceller) {
-			return ExchangeExternalAccountToken(ext, scope, prefix, canceller);
+		                 "': "](const std::string &login, const http::Canceller &canceller) {
+			return ExchangeExternalAccountToken(ext, scope, prefix, login, canceller);
 		};
 		break;
 	case AdcKind::AUTHORIZED_USER:
@@ -773,8 +778,9 @@ void KeepInSecret(ClientContext &context, const std::string &secret_name, const 
 
 //! Google's consent page in the user's browser, and the redirect back to this
 //! computer.
-oauth2::TokenAnswer SignIn(const GDriveQuery &query, const std::string &secret_name, const std::string &client_id,
-                           const std::string &client_secret, const std::string &scope, const std::string &port) {
+oauth2::TokenAnswer SignIn(const GDriveQuery &query, const std::string &identity, const std::string &secret_name,
+                           const std::string &client_id, const std::string &client_secret, const std::string &scope,
+                           const std::string &port) {
 	const auto google = BuildGoogleOAuthParams(scope);
 	auto provider = GoogleProvider(google.token_url);
 	provider.authorization_url = google.auth_url;
@@ -804,7 +810,8 @@ oauth2::TokenAnswer SignIn(const GDriveQuery &query, const std::string &secret_n
 		waiting.deadline = std::min(waiting.deadline, std::chrono::steady_clock::now() + std::chrono::seconds(60));
 		const auto code = listener.Wait(login, provider.name, waiting);
 		IncrementGlobalTokenRequest();
-		return oauth2::ExchangeCode(AccessTo(provider.token_url), provider, client, login, code, query.Canceller());
+		return oauth2::ExchangeCode(AccessTo(provider.token_url, identity), provider, client, login, code,
+		                            query.Canceller());
 	} catch (const oauth2::LoginError &e) {
 		if (e.problem == oauth2::LoginProblem::CANCELLED) {
 			query.Check();
@@ -897,7 +904,7 @@ GDriveAuthContext BuildContextFromAuthorizationCode(const GDriveQuery &query, Cl
 	}
 
 	const auto tokens =
-	    SignIn(query, secret_name, client_id, client_secret, scope, GetOrEmpty(kv, "redirect_port"));
+	    SignIn(query, cache_key, secret_name, client_id, client_secret, scope, GetOrEmpty(kv, "redirect_port"));
 	if (!tokens.refresh_token.empty()) {
 		KeepInSecret(context, secret_name, tokens);
 	}

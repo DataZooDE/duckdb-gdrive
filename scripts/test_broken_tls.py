@@ -5,7 +5,8 @@ OpenSSL writes without MSG_NOSIGNAL (the request, close_notify), so writing to a
 SIGPIPE, which the DuckDB CLI does not ignore: it ends without a word. That is every token request and every request
 of the Drive and Sheets data path, including the connection kept open for the next request.
 
-The peer here only breaks connections; it stands for no Drive behaviour and nothing about Drive is asserted. A stock
+The peer here only breaks connections, or lets the query be stopped while it waits; it stands for no Drive behaviour and
+nothing about Drive is asserted. A stock
 DuckDB CLI loads the shipped extension. An LD_PRELOAD resolver shim sends every *.googleapis.com name to a loopback
 port and refuses every other name and every non-loopback address, so nothing can leave the machine. Certificates, keys
 and credentials are made up for the run. After each case the CLI must answer the next statement.
@@ -16,6 +17,7 @@ Needs python3, openssl, a C compiler and a stock `duckdb` of the extension's ver
 """
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -26,6 +28,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 HOSTS = ["www.googleapis.com", "sheets.googleapis.com", "oauth2.googleapis.com", "sts.googleapis.com",
@@ -121,8 +124,9 @@ class Peer:
     early   resets right after the handshake;
     kept    answers "not found" on a connection it says it keeps, then resets it;
     second  answers the first request (a token), resets on the next connection's request;
-    a function of the request line and the headers: returns (status, headers, document) to answer, "reset", or
-            "silent" to say nothing until the client goes."""
+    a function of the request line and the headers (the body is headers[""]): returns (status, headers, document or
+            bytes) to answer, "reset", "silent" to say nothing until the client goes, or "cut" to break off within
+            an answer that says 200."""
 
     def __init__(self, files, kind):
         self.kind = kind
@@ -154,7 +158,7 @@ class Peer:
         while b"\r\n\r\n" not in data:
             chunk = tls.recv(65536)
             if not chunk:
-                return data
+                return data, b""
             data += chunk
         head, _, body = data.partition(b"\r\n\r\n")
         length = 0
@@ -166,7 +170,7 @@ class Peer:
             if not chunk:
                 break
             body += chunk
-        return head
+        return head, body
 
     @staticmethod
     def _answer(tls, status, doc):
@@ -176,10 +180,12 @@ class Peer:
 
     def _follow(self, tls):
         while True:
-            lines = self._read_request(tls).decode(errors="replace").split("\r\n")
+            head, sent = self._read_request(tls)
+            lines = head.decode(errors="replace").split("\r\n")
             if not lines[0]:
                 return
             headers = {k.lower(): v.strip() for k, _, v in (line.partition(":") for line in lines[1:])}
+            headers[""] = sent
             self.requests.append(lines[0])
             self.seen.append((lines[0], headers))
             what = self.kind(lines[0], headers)
@@ -189,8 +195,11 @@ class Peer:
             if what == "silent":
                 tls.recv(1)
                 return
+            if what == "cut":
+                tls.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n{"id":')
+                return
             status, extra, doc = what
-            body = json.dumps(doc).encode()
+            body = doc if isinstance(doc, bytes) else json.dumps(doc).encode()
             tls.sendall(b"".join([f"HTTP/1.1 {status}\r\nContent-Length: {len(body)}\r\n".encode(),
                                   *(f"{k}: {v}\r\n".encode() for k, v in extra.items()), b"\r\n", body]))
 
@@ -204,7 +213,7 @@ class Peer:
             if callable(self.kind):
                 self._follow(tls)
                 return
-            request = self._read_request(tls)
+            request, _ = self._read_request(tls)
             self.requests.append(request.split(b"\r\n")[0].decode(errors="replace"))
             if self.kind == "kept":
                 self._answer(tls, b"404 Not Found", {"error": {"code": 404, "message": "File not found",
@@ -229,10 +238,12 @@ def check(name, cond, detail=""):
         failures.append(name)
 
 
-def run_case(tools, name, kind, secret, statements, expect, env_extra=None, reached=True, interrupt_after=None):
+def run_case(tools, name, kind, secret, statements, expect, env_extra=None, reached=True, interrupt_after=None,
+             interrupt_at=None, never=()):
     """The statements against a connection that breaks, then SELECT 'still here'. Returns the peer and the seconds.
     `reached`: must the server be reached (None: either way)? `interrupt_after`: Ctrl-C that many seconds after the
-    first request; the CLI then ends, so the last statement is not expected."""
+    first request; `interrupt_at`: when the first request arrives whose line it is true for, which is then answered a
+    moment later. The CLI then ends, so the last statement is not expected. `never`: must not be in the output."""
     cli, ext, files, tmp = tools
     peer = Peer(files, kind)
     env = {"PATH": os.environ.get("PATH", "/usr/bin"), "HOME": tmp, "LD_PRELOAD": files["shim"],
@@ -241,6 +252,17 @@ def run_case(tools, name, kind, secret, statements, expect, env_extra=None, reac
     sql = "\n".join([f"LOAD '{ext}';", f"CREATE TEMPORARY SECRET g (TYPE gdrive{secret});", *statements,
                      "SELECT 'still here';", ""])
     started = time.monotonic()
+    if interrupt_at is not None:
+        def stopping(line, headers):
+            nonlocal started
+            if not stopping.done and interrupt_at(line):
+                stopping.done = True
+                started = time.monotonic()
+                p.send_signal(signal.SIGINT)
+                time.sleep(0.5)
+            return kind(line, headers)
+        stopping.done = False
+        peer.kind = stopping
     p = subprocess.Popen([cli, "-unsigned", "-no-init", "-csv"], stdin=subprocess.PIPE,
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, cwd=tmp)
     if interrupt_after is not None:
@@ -269,10 +291,12 @@ def run_case(tools, name, kind, secret, statements, expect, env_extra=None, reac
         return peer, took
     if reached is not None:
         check(f"{name}: the server was {'' if reached else 'not '}reached", (peer.handshakes > 0) == reached, text[-500:])
-    if interrupt_after is None:
+    if interrupt_after is None and interrupt_at is None:
         check(f"{name}: the next statement is answered", "still here" in p.stdout_text, text[-500:])
     for fragment in expect:
         check(f"{name}: the output says {fragment!r}", fragment in text, text[-800:])
+    for fragment in never:
+        check(f"{name}: the output does not say {fragment!r}", fragment not in text, text[-800:])
     return peer, took
 
 
@@ -305,6 +329,77 @@ def until(breaks, how="reset"):
             return "200 OK", {}, {"files": []}
         return "200 OK", {}, {"id": "abc", "name": "abc", "mimeType": "application/vnd.google-apps.spreadsheet"}
     return follow
+
+
+class Remembers:
+    """until(), but what was created is there afterwards and what was trashed is not: enough for a COPY to go on, and to
+    count what it leaves behind."""
+
+    def __init__(self, breaks=lambda *_: False, how="reset"):
+        self.breaks, self.how = breaks, how
+        self.other = until(lambda *_: False)
+        self.files = {}  # id: name, None once trashed
+        self.parents = {}
+        self.ids = 0
+        self.open = None  # of the upload session: id, name
+
+    def add(self, name):
+        self.ids += 1
+        self.files[f"invented{self.ids:025d}"] = name
+        self.parents[f"invented{self.ids:025d}"] = "root"
+
+    def named(self, name):
+        return sum(n == name for n in self.files.values())
+
+    def like(self, pattern):
+        return sorted(n for n in self.files.values() if n and re.fullmatch(pattern, n))
+
+    def _meta(self, key):
+        folder = "." not in self.files[key]
+        return "200 OK", {}, {"id": key, "name": self.files[key], "headRevisionId": "1", "size": "1",
+                              "mimeType": "application/vnd.google-apps.folder" if folder else "text/csv"}
+
+    def __call__(self, line, headers):
+        method, target = line.split(" ")[:2]
+        path, _, query = target.partition("?")
+        query = dict(urllib.parse.parse_qsl(query))
+        body = headers[""]
+        part = lambda key: (re.search(b'"%s":"([^"]*)"' % key, body[:2000]) or [b"", b""])[1].decode()
+        parent = (re.search(rb'"parents":\["([^"]*)"', body[:2000]) or [b"", b"root"])[1].decode()
+        last = headers.get("content-range", "/*").rpartition("/")[2] != "*"
+        if method == "PUT" and last and self.open:
+            self.files[self.open[0]] = self.open[1]
+        elif query.get("uploadType") == "resumable" and "upload_id" not in query:
+            self.open = part(b"id"), part(b"name")
+            self.parents[self.open[0]] = parent
+        elif method == "POST" and path.endswith("/drive/v3/files"):
+            self.files[part(b"id")] = part(b"name")
+            self.parents[part(b"id")] = parent
+        key = path.rpartition("/")[2]
+        if method == "PATCH" and key in self.files:
+            self.files[key] = None if b'"trashed":true' in body else part(b"name") or self.files[key]
+            self.parents[key] = query.get("addParents", self.parents[key])
+        if self.breaks(line, headers):
+            return self.how
+        if path.endswith("/generateIds"):
+            self.ids += int(query["count"])
+            return "200 OK", {}, {"ids": [f"invented{self.ids - i:025d}" for i in range(int(query["count"]))]}
+        if method == "PUT" and last and self.open:
+            return self._meta(self.open[0])
+        if method == "POST" and path.endswith("/drive/v3/files") and "upload_id" not in query and \
+                query.get("uploadType") != "resumable":
+            return self._meta(part(b"id"))
+        if method == "GET" and path == "/drive/v3/files":
+            name = re.search(r"name='([^']*)'", query["q"])
+            within = re.search(r"'([^']*)' in parents", query["q"])
+            return "200 OK", {}, {"files": [self._meta(k)[2] for k, n in self.files.items()
+                                            if n and (not within or self.parents[k] == within[1]) and
+                                            (not name or n == name[1])]}
+        if self.files.get(key):
+            return self._meta(key)
+        if key == "root":
+            return "200 OK", {}, {"id": key, "name": key, "mimeType": "application/vnd.google-apps.folder"}
+        return self.other(line, headers)
 
 
 def writes(tools, token):
@@ -344,6 +439,62 @@ def writes(tools, token):
             "COPY (SELECT repeat('x', 1000) FROM range(300000)) TO 'gdrive://x.csv' (HEADER false);"]
     peer, _ = run_case(tools, name, until(lambda *_: False), token, slow, [], interrupt_after=1)
     check(f"{name}: the session is cancelled", count(peer, "DELETE") == 1, str(peer.requests)[-600:])
+
+
+def tokens(tools, files, tmp):
+    read = "SELECT * FROM read_text('gdrive://{}');"
+    secret = ", PROVIDER service_account, KEY_FILE '{}'"
+
+    def key_file(name, **change):
+        with open(files["account"]) as f:
+            doc = {**json.load(f), **change}
+        with open(os.path.join(tmp, name), "w") as f:
+            json.dump(doc, f)
+        return f.name
+
+    # one login has to wait, another has not
+    asked = []
+
+    def first_waits(line, headers):
+        if line.startswith("POST /token"):
+            asked.append(line)
+            if len(asked) == 1:
+                return "429 Too Many Requests", {"Retry-After": "50"}, {}
+            return "200 OK", {}, {"access_token": "invented", "expires_in": 3600, "token_type": "Bearer"}
+        return "404 Not Found", {}, {"error": {"code": 404, "errors": [{"reason": "notFound"}]}}
+    other = key_file("second.json", client_email="y@invented.invalid")
+    name = "a token limit of one login"
+    _, took = run_case(tools, name, first_waits, secret.format(files["account"]) + ", SCOPE 'gdrive://a'",
+                       [f"CREATE TEMPORARY SECRET h (TYPE gdrive{secret.format(other)}, SCOPE 'gdrive://b');",
+                        read.format("a/x"), read.format("b/x")], ["returned HTTP 429"])
+    check(f"{name}: does not hold back another", len(asked) == 2 and took < 15, f"{len(asked)} asked, {took:.1f} s")
+
+    # a login goes to the address it was made for, and only there
+    name = "a token endpoint that redirects"
+    peer, _ = run_case(tools, name, lambda *_: ("302 Found", {"Location": "https://sts.googleapis.com/token"}, {}),
+                       secret.format(files["account"]), [read.format("a")], ["returned HTTP 302"])
+    check(f"{name}: is not followed", len(peer.requests) == 1, str(peer.requests))
+    run_case(tools, "a token endpoint without TLS", "reset",
+             secret.format(key_file("plain.json", token_uri="http://oauth2.googleapis.com/token")), [read.format("a")],
+             ["https"], reached=False)
+
+
+def log(tools, files):
+    """The HTTP log has the requests, and nothing that lets a reader of it in."""
+    kept = Remembers()
+
+    def follow(line, headers):
+        if line.startswith("POST /token"):
+            return "200 OK", {}, {"access_token": "secret-access", "expires_in": 3600, "token_type": "Bearer"}
+        return kept(line, headers)
+    name = "the HTTP log"
+    peer, _ = run_case(tools, name, follow, f", PROVIDER service_account, KEY_FILE '{files['account']}'",
+                       ["CALL enable_logging('HTTP', storage = 'memory');", "SET gdrive_upload_chunk_bytes = 262144;",
+                        "COPY (SELECT repeat('x', 1000) FROM range(300)) TO 'gdrive://x.csv' (HEADER false);",
+                        ".mode line", "SELECT message FROM duckdb_logs;"],
+                       ["upload_id=redacted"],
+                       never=["secret-access", "upload_id=invented", "PRIVATE KEY", "assertion=ey", "Bearer"])
+    check(f"{name}: there was a login to hide", any("authorization" in h for _, h in peer.seen))
 
 
 def ends_at_once(tools, token, files, account, adc):
@@ -475,6 +626,8 @@ def main():
         run_case(tools, "impersonation: reset while the answer is awaited", "second", "", [read],
                  ["no response from the service-account impersonation endpoint"], adc("federated"))
         writes(tools, token)
+        tokens(tools, files, tmp)
+        log(tools, files)
         ends_at_once(tools, token, files, account, adc)
         external_access(tools, token, account)
         sign_in(tools)
