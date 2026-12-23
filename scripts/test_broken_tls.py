@@ -441,6 +441,16 @@ def writes(tools, token):
     check(f"{name}: the session is cancelled", count(peer, "DELETE") == 1, str(peer.requests)[-600:])
 
 
+def cut_answers(tools, token):
+    """An answer that breaks off says nothing, whatever status it began with."""
+    big = ["SET gdrive_upload_chunk_bytes = 262144;",
+           "COPY (SELECT repeat('x', 1000) FROM range(300)) TO 'gdrive://x.csv' (HEADER false);"]
+    kept = Remembers(lambda line, headers: line.startswith("PUT") and not headers["content-range"].endswith("/*"), "cut")
+    name = "large upload: every answer to the last chunk is cut off"
+    run_case(tools, name, kept, token, big, [], never=["Error"])
+    check(f"{name}: one file", kept.named("x.csv") == 1, str(kept.files))
+
+
 def tokens(tools, files, tmp):
     read = "SELECT * FROM read_text('gdrive://{}');"
     secret = ", PROVIDER service_account, KEY_FILE '{}'"
@@ -715,6 +725,7 @@ def main():
         run_case(tools, "impersonation: reset while the answer is awaited", "second", "", [read],
                  ["no response from the service-account impersonation endpoint"], adc("federated"))
         writes(tools, token)
+        cut_answers(tools, token)
         tokens(tools, files, tmp)
         log(tools, files)
         attached(tools, token)

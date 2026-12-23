@@ -1066,8 +1066,10 @@ public:
 			}
 			UploadReply reply;
 			reply.transport_ok = raw.Answered();
-			reply.status = raw.response.status;
-			reply.range = raw.response.Header("range");
+			if (reply.transport_ok) { // an answer that broke off says nothing, whatever status it began with
+				reply.status = raw.response.status;
+				reply.range = raw.response.Header("range");
+			}
 			const bool refused = reply.transport_ok && reply.status != 308 && (reply.status < 200 || reply.status >= 300);
 			GDriveError err;
 			if (refused) {
@@ -1129,6 +1131,7 @@ public:
 		// answers 499.
 		Call call("DELETE", path, &DriveCallStats::upload_aborts);
 		call.with_token = false;
+		call.at_once = true; // a pause that Google asked for would outlast the 5 seconds
 		call.max_retries = 0;
 		call.request.repeat = http::Repeat::SAFE; // not waited for longer than that
 		AttemptLog log;
@@ -1217,6 +1220,7 @@ private:
 		int64_t DriveCallStats::*counter;
 		std::vector<int> ok = {200};
 		bool with_token = true;
+		bool at_once = false; //!< also while Google wants the login to wait
 		int max_retries = GooglePolicy().max_retries;
 		int64_t range_off = -1; //!< for the trace
 		int64_t range_len = -1;
@@ -1350,7 +1354,11 @@ private:
 			}
 		};
 		DriveLogin login(request.origin, identity_, call.with_token ? tokens_.get() : nullptr);
-		const auto parts = GDriveWire::Get().PartsFor(request.origin, identity_);
+		http::SharedGovernor own_pace;
+		own_pace.governor.AddScan(1);
+		const auto shared = GDriveWire::Get().PartsFor(request.origin, identity_);
+		const http::ExchangeParts parts {shared.transport, shared.pool, call.at_once ? own_pace : shared.governor,
+		                                 shared.clock};
 		try {
 			auto outcome =
 			    http::Exchange(parts, std::move(request), query.Canceller(), std::move(policy), &login).Run();
