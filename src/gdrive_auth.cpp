@@ -264,7 +264,11 @@ public:
 		}
 	}
 
-	std::string Token() override {
+	std::string Token(const std::string &rejected, const datazoo::http::Canceller &) override {
+		if (!rejected.empty()) {
+			const auto other = Refresh(rejected);
+			return other.empty() ? rejected : other;
+		}
 		std::string cached;
 		if (TryFresh(cached)) {
 			return cached;
@@ -285,7 +289,10 @@ public:
 		return MintAndStore();
 	}
 
-	std::string Refresh(const std::string &rejected) override {
+	std::string Identity() const override {
+		return cache_key;
+	}
+	std::string Refresh(const std::string &rejected) {
 		std::lock_guard<std::mutex> mint_guard(*mint_lock);
 		{
 			std::lock_guard<std::mutex> guard(CacheMutex());
@@ -364,11 +371,11 @@ class StaticTokenSource : public GDriveTokenSource {
 public:
 	explicit StaticTokenSource(std::string token_p) : token(std::move(token_p)) {
 	}
-	std::string Token() override {
-		return token;
+	std::string Token(const std::string &, const datazoo::http::Canceller &) override {
+		return token; // also after a 401, which then stands
 	}
-	std::string Refresh(const std::string &) override {
-		return std::string(); // the 401 stands
+	std::string Identity() const override {
+		return FingerprintKey("", "token", {token});
 	}
 
 private:
@@ -782,7 +789,7 @@ GDriveAuthContext BuildContextFromServiceAccount(const KeyValueSecret &kv, const
 
 	GDriveAuthContext ctx;
 	ctx.tokens = std::make_shared<CachedTokenSource>(cache_key, std::move(mint), max_age_seconds);
-	ctx.tokens->Token(); // eagerly: a bad key fails here, naming the secret
+	ctx.tokens->Token(std::string(), datazoo::http::Canceller()); // eagerly: a bad key fails here, naming the secret
 	ctx.drive_id = GetOrEmpty(kv, "drive_id");
 	ctx.root_folder_id = GetOrEmpty(kv, "root_folder_id");
 	ctx.scope = scope;
@@ -935,7 +942,7 @@ GDriveAuthContext BuildContextFromCredentialChain(optional_ptr<FileOpener> opene
 
 	GDriveAuthContext ctx;
 	ctx.tokens = std::make_shared<CachedTokenSource>(cache_key, std::move(mint), max_age_seconds);
-	ctx.tokens->Token();
+	ctx.tokens->Token(std::string(), datazoo::http::Canceller());
 	ctx.drive_id = GetOrEmpty(kv, "drive_id");
 	ctx.root_folder_id = GetOrEmpty(kv, "root_folder_id");
 	ctx.scope = scope;
@@ -1017,7 +1024,7 @@ GDriveAuthContext BuildContextFromAuthorizationCode(ClientContext &context, cons
 		auto tokens = std::make_shared<CachedTokenSource>(
 		    cache_key, RefreshGrantMint(client_id, client_secret, stored_refresh, secret_name), max_age_seconds);
 		try {
-			tokens->Token();
+			tokens->Token(std::string(), datazoo::http::Canceller());
 			return make_ctx(std::move(tokens));
 		} catch (const std::exception &) {
 			// Fall through to a fresh consent: a revoked or expired refresh
@@ -1138,7 +1145,7 @@ GDriveAuthContext BuildContextFromConfig(const KeyValueSecret &kv, const std::st
 	auto make_ctx = [&](std::shared_ptr<GDriveTokenSource> tokens) {
 		GDriveAuthContext ctx;
 		ctx.tokens = std::move(tokens);
-		ctx.tokens->Token(); // eagerly: a bad refresh token fails here, naming the secret
+		ctx.tokens->Token(std::string(), datazoo::http::Canceller()); // eagerly: a bad refresh token fails here, naming the secret
 		ctx.drive_id = GetOrEmpty(kv, "drive_id");
 		ctx.root_folder_id = GetOrEmpty(kv, "root_folder_id");
 		ctx.scope = scope;
@@ -1275,8 +1282,9 @@ GDriveAuthContext GetAuthContext(optional_ptr<FileOpener> opener, const std::str
 		                             "got %lld",
 		                             static_cast<long long>(max_age.GetValue<int64_t>()));
 	}
-	auto with_identity = [&identity](GDriveAuthContext ctx) {
+	auto with_identity = [&identity, opener](GDriveAuthContext ctx) {
 		ctx.identity = identity;
+		ctx.query = GDriveQuery(opener);
 		return ctx;
 	};
 

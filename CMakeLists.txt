@@ -59,31 +59,23 @@ endif()
 # ---------------------------------------------------------------------------
 # duckdb-compat: one source tree for DuckDB 1.5 and 2.0. Header-only
 # API-shape shims (DataZooDE/duckdb-compat); no `#if` on DuckDB versions at
-# call sites. Before datazoo-oauth2, which links the duckdb_compat target.
+# call sites. Before datazoo-http, which takes its include path.
 # ---------------------------------------------------------------------------
 add_subdirectory(duckdb-compat)
 include_directories(duckdb-compat/include)
 
 # ---------------------------------------------------------------------------
-# datazoo-oauth2 (D-11, REQ-A-01/A-02; design in docs/hld.md section 5.4).
-#
-# The shared OAuth2 stack: authorization-code + PKCE, the loopback redirect
-# server, cross-platform browser launch, and get-token-with-refresh against a
-# DuckDB secret. Extracted from erpl-web, which now consumes it too, so there
-# is one implementation rather than a fork.
+# datazoo-http (D-11; before: datazoo-oauth2) -- the HTTP client and the logins
+# that our extensions share. See docs/design/datazoo-http-move.md.
 #
 # Pinned by commit, not tracked by branch: each consumer pins its own, so
 # neither is forced to upgrade on the other's schedule (R-9).
 #
-# Native only, like posthog-telemetry: the loopback server and the browser
-# launcher have no meaning under emscripten.
-#
-# NOT wired into the extension's sources yet -- PROVIDER authorization_code is
-# the next slice. This pins and builds the dependency so that landing it is a
-# code change rather than a build-system change.
+# Its transport needs zlib, and brings its own httplib where DuckDB's is older.
 # ---------------------------------------------------------------------------
 if(NOT EMSCRIPTEN)
-    add_subdirectory(datazoo-oauth2)
+    set(DATAZOO_HTTP_TRANSPORT ON CACHE BOOL "" FORCE)
+    add_subdirectory(datazoo-http)
 endif()
 
 # ---------------------------------------------------------------------------
@@ -114,6 +106,7 @@ file(GLOB PURE_SOURCES CONFIGURE_DEPENDS
     src/gdrive_identity.cpp
     src/gdrive_token_policy.cpp
     src/gdrive_upload_plan.cpp
+    src/gdrive_repeat.cpp
     src/gdrive_rows.cpp
     src/gdrive_change_scope.cpp
     src/gdrive_weburl.cpp
@@ -128,6 +121,7 @@ file(GLOB PURE_SOURCES CONFIGURE_DEPENDS
 file(GLOB DUCKDB_SOURCES CONFIGURE_DEPENDS
     src/gdrive_extension.cpp
     src/gdrive_client.cpp
+    src/gdrive_wire.cpp
     src/gdrive_secret.cpp
     src/gdrive_auth.cpp
     src/gdrive_service_account_duckdb.cpp
@@ -160,8 +154,8 @@ target_compile_features(${EXTENSION_NAME} PRIVATE cxx_std_17)
 target_compile_features(${LOADABLE_EXTENSION_NAME} PRIVATE cxx_std_17)
 
 if(NOT EMSCRIPTEN)
-    target_link_libraries(${EXTENSION_NAME} OpenSSL::SSL OpenSSL::Crypto jwt-cpp::jwt-cpp posthog_telemetry datazoo_oauth2)
-    target_link_libraries(${LOADABLE_EXTENSION_NAME} OpenSSL::SSL OpenSSL::Crypto jwt-cpp::jwt-cpp posthog_telemetry datazoo_oauth2)
+    target_link_libraries(${EXTENSION_NAME} OpenSSL::SSL OpenSSL::Crypto jwt-cpp::jwt-cpp posthog_telemetry datazoo_http_duckdb datazoo_http_transport datazoo_oauth2)
+    target_link_libraries(${LOADABLE_EXTENSION_NAME} OpenSSL::SSL OpenSSL::Crypto jwt-cpp::jwt-cpp posthog_telemetry datazoo_http_duckdb datazoo_http_transport datazoo_oauth2)
 else()
     target_link_libraries(${EXTENSION_NAME} OpenSSL::SSL OpenSSL::Crypto jwt-cpp::jwt-cpp)
     target_link_libraries(${LOADABLE_EXTENSION_NAME} OpenSSL::SSL OpenSSL::Crypto jwt-cpp::jwt-cpp)
@@ -225,7 +219,7 @@ if(Catch2_FOUND AND NOT EMSCRIPTEN AND GDRIVE_BUILD_UNIT_TESTS)
       ${PURE_SOURCES}
       ${GDRIVE_UNIT_TEST_SOURCES}
     )
-    target_include_directories(gdrive_unit_tests PRIVATE src/include)
+    target_include_directories(gdrive_unit_tests PRIVATE src/include datazoo-http/src/include)
     target_compile_features(gdrive_unit_tests PRIVATE cxx_std_17)
     target_link_libraries(gdrive_unit_tests PRIVATE
       Catch2::Catch2WithMain

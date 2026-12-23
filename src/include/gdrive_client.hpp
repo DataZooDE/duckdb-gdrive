@@ -124,6 +124,9 @@ struct DriveResponse {
 	//! 5xx) and was re-sent, so it may have been applied. What makes a later
 	//! 409 fileIdInUse "ours" (InterpretCreateReply).
 	bool had_ambiguous_attempt = false;
+	//! Some attempt, the last one included, may have been applied. False after
+	//! !ok: Drive did nothing.
+	bool may_have_landed = false;
 };
 
 class GDriveClient {

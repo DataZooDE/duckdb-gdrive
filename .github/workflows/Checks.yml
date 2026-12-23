@@ -180,6 +180,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Build + run the pure-logic tests
         run: |
+          git submodule update --init --depth 1 datazoo-http # headers only
           cmake -S test/cpp -B build/unit
           cmake --build build/unit -j
           ./build/unit/gdrive_unit_tests --reporter console::out=-

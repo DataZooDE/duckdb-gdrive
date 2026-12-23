@@ -1,5 +1,7 @@
 #pragma once
 
+#include "gdrive_wire.hpp"
+
 #include "duckdb/common/optional_ptr.hpp"
 #include <memory>
 #include <string>
@@ -32,17 +34,20 @@ class GDriveTokenSource {
 public:
 	virtual ~GDriveTokenSource() = default;
 	//! A token valid for at least the next minute, served from the process-wide
-	//! token cache and minted when absent or about to expire. May throw (a
-	//! DuckDB exception naming the secret) when minting fails.
-	virtual std::string Token() = 0;
-	//! After Drive answered 401 to `rejected`: the newer token another thread
-	//! already obtained, else a freshly minted one -- or the EMPTY string when
-	//! there is nothing to refresh with (a pasted ACCESS_TOKEN alone), in which
-	//! case the 401 stands. THROWS a DuckDB exception naming the secret when a
-	//! mint is attempted and fails (e.g. a revoked refresh token); that error
-	//! replaces the 401, since it says what to fix. A failed mint is
-	//! remembered for 30 s and rethrown without contacting the token endpoint.
-	virtual std::string Refresh(const std::string &rejected) = 0;
+	//! store and minted when absent or about to expire.
+	//!
+	//! `rejected`: the token Drive has just answered with 401, or empty. Then the
+	//! newer one another thread already obtained, else a freshly minted one --
+	//! or `rejected` again when there is nothing to refresh with (a pasted
+	//! ACCESS_TOKEN alone), in which case the 401 stands.
+	//!
+	//! THROWS a DuckDB exception naming the secret when a mint is attempted and
+	//! fails (e.g. a revoked refresh token); that error replaces the 401, since
+	//! it says what to fix. A failed mint is remembered for 30 s and rethrown
+	//! without contacting the token endpoint.
+	virtual std::string Token(const std::string &rejected, const datazoo::http::Canceller &canceller) = 0;
+	//! Whose login it is, as a hash without credentials.
+	virtual std::string Identity() const = 0;
 };
 
 //! What the filesystem needs out of a resolved gdrive secret.
@@ -83,6 +88,8 @@ struct GDriveAuthContext {
 	//! Empty for service accounts, which carry their own project association
 	//! and need no header.
 	std::string quota_project_id;
+	//! The query the requests are made for.
+	GDriveQuery query;
 };
 
 //! Resolve a secret to a token source, obtaining a first token eagerly (so a

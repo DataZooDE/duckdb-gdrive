@@ -35,7 +35,7 @@ class ExtensionLoader;
 
 namespace gdrive {
 
-class GDriveTokenSource;
+struct GDriveAuthContext;
 
 //! Snapshot of the process-wide aggregate (NOT reset by any one
 //! GDriveClientImpl's ResetStats() -- see gdrive_client.cpp for the rationale).
@@ -62,14 +62,12 @@ void IncrementGlobalCacheMiss();
 //! STS, browser flow). Counted by the token source, not the client.
 void IncrementGlobalTokenRequest();
 
-//! The filesystem's one way to obtain a transport. `tokens` is the source
-//! resolved via gdrive_auth.hpp's GetAuthContext(): the client asks it for a
-//! token per request and, on a 401, for ONE refresh. `drive_id`, when
-//! non-empty, scopes every files.list to that Shared Drive (corpora=drive, per
-//! HLD section 4 mitigation 3 / D-5).
-std::unique_ptr<GDriveClient> CreateGDriveClient(std::shared_ptr<GDriveTokenSource> tokens,
-                                                 const std::string &drive_id = "",
-                                                 const std::string &quota_project_id = "");
+//! The filesystem's one way to obtain a transport, from what GetAuthContext()
+//! resolved: the client asks `auth.tokens` for a token per request and, on a
+//! 401, for ONE refresh. `auth.drive_id`, when non-empty, scopes every
+//! files.list to that Shared Drive (corpora=drive, per HLD section 4
+//! mitigation 3 / D-5).
+std::unique_ptr<GDriveClient> CreateGDriveClient(const GDriveAuthContext &auth);
 
 //! Registers gdrive_stats() -- one row per counter (metric VARCHAR, value
 //! BIGINT) -- reading GetGlobalDriveCallStats(). Call once from

@@ -42,8 +42,8 @@ SHIM = r"""
 #include <string.h>
 #include <sys/socket.h>
 
-/* Test-only resolver: *.googleapis.com -> 127.0.0.1:GDRIVE_TLS_TEST_PORT; every other name fails, and so does
-   connect() to anything but loopback. */
+/* Test-only resolver: *.googleapis.com -> 127.0.0.1, and there port 443 -> GDRIVE_TLS_TEST_PORT; every other name
+   fails, and so does connect() to anything but loopback. */
 int getaddrinfo(const char *node, const char *service, const struct addrinfo *hints, struct addrinfo **res) {
 	static int (*real)(const char *, const char *, const struct addrinfo *, struct addrinfo **);
 	if (!real) real = dlsym(RTLD_NEXT, "getaddrinfo");
@@ -64,9 +64,12 @@ int getaddrinfo(const char *node, const char *service, const struct addrinfo *hi
 int connect(int fd, const struct sockaddr *addr, socklen_t len) {
 	static int (*real)(int, const struct sockaddr *, socklen_t);
 	if (!real) real = dlsym(RTLD_NEXT, "connect");
+	const char *port = getenv("GDRIVE_TLS_TEST_PORT");
 	if (addr && addr->sa_family == AF_INET) {
-		const struct sockaddr_in *in = (const struct sockaddr_in *)addr;
-		if ((ntohl(in->sin_addr.s_addr) >> 24) != 127) { errno = ECONNREFUSED; return -1; }
+		struct sockaddr_in in = *(const struct sockaddr_in *)addr;
+		if ((ntohl(in.sin_addr.s_addr) >> 24) != 127) { errno = ECONNREFUSED; return -1; }
+		if (port && ntohs(in.sin_port) == 443) in.sin_port = htons(atoi(port));
+		return real(fd, (const struct sockaddr *)&in, sizeof in);
 	} else if (addr && addr->sa_family == AF_INET6) {
 		const struct sockaddr_in6 *in6 = (const struct sockaddr_in6 *)addr;
 		if (!IN6_IS_ADDR_LOOPBACK(&in6->sin6_addr)) { errno = ECONNREFUSED; return -1; }
@@ -313,7 +316,8 @@ def writes(tools, token):
     name = "small upload: reset while the answer is awaited"
     peer, _ = run_case(tools, name, until(lambda line, _: "uploadType=multipart" in line), token,
                        ["COPY (SELECT 1) TO 'gdrive://x.csv';"], ["Nothing was written: the reserved id is unused"])
-    check(f"{name}: sent 5 times", count(peer, "uploadType=multipart") == 5, str(peer.requests))
+    # 5 attempts; a kept connection that turns out to be gone is replaced at once and not counted
+    check(f"{name}: sent 5 or 6 times", count(peer, "uploadType=multipart") in (5, 6), str(peer.requests))
 
     # a chunk that broke is never sent again blindly: the session is asked first
     name = "large upload: reset while a chunk is sent"

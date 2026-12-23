@@ -3,6 +3,7 @@
         "openssl",
         "jwt-cpp",
         "picojson",
+        "zlib",
         {
             "$comment": [
                 "Not on Windows, matching what CMakeLists.txt already decides:",

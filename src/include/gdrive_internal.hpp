@@ -33,15 +33,6 @@
 namespace duckdb {
 namespace gdrive {
 
-//! Convenience overload over gdrive_stats.hpp's CreateGDriveClient(token,
-//! drive_id): builds a client straight from an already-resolved auth
-//! context, which is what every call site in this track actually has on
-//! hand. T2.B (src/gdrive_client.cpp) owns the real factory and the
-//! per-process stats registry it feeds.
-inline std::unique_ptr<GDriveClient> CreateGDriveClient(const GDriveAuthContext &auth_context) {
-	return CreateGDriveClient(auth_context.tokens, auth_context.drive_id, auth_context.quota_project_id);
-}
-
 //! Escape a literal for Drive's `q` query syntax: backslash and single-quote
 //! are backslash-escaped. This is Drive query syntax, not SQL, and not URL
 //! percent-encoding -- a distinct escaping pass from anything the URI parser

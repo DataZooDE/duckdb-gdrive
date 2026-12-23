@@ -62,6 +62,7 @@ add_executable(gdrive_unit_tests
     ${GD_ROOT}/src/gdrive_identity.cpp
     ${GD_ROOT}/src/gdrive_token_policy.cpp
     ${GD_ROOT}/src/gdrive_upload_plan.cpp
+    ${GD_ROOT}/src/gdrive_repeat.cpp
     ${GD_ROOT}/src/gdrive_rows.cpp
     ${GD_ROOT}/src/gdrive_change_scope.cpp
     ${GD_ROOT}/src/gdrive_weburl.cpp
@@ -73,6 +74,7 @@ add_executable(gdrive_unit_tests
 target_compile_definitions(gdrive_unit_tests PRIVATE PICOJSON_USE_INT64)
 target_include_directories(gdrive_unit_tests PRIVATE
     ${GD_ROOT}/src/include
+    ${GD_ROOT}/datazoo-http/src/include
     ${CMAKE_BINARY_DIR}/inc
     ${jwtcpp_SOURCE_DIR}/include
 )
