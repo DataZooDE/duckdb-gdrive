@@ -279,3 +279,25 @@ many files, side by side; returning rows of `read_gdrive_files`, `search_gdrive`
 - Proxies: only checked for reading metadata, not for tokens or uploads.
 - `ATTACH` of a database on Drive and DuckLake: that they have no `ClientContext` was read, not tried.
 - The telemetry library has its own TLS client. Whether it can raise SIGPIPE was not examined; it is not part of this move.
+
+## 11. Measured after the move
+
+Stock DuckDB 2.0.1, release builds before and after the token and client moves, against a local TLS server that throws bodies away.
+It says what the extension costs, not how fast Google is. One machine that was also building other things: read the large
+differences, not the small ones.
+
+| Case | Before | After |
+|---|---|---|
+| streaming `COPY`, 1 GB, 16 MiB chunks | 61.6 s, 51 handshakes, peak 736 MB | 1.8 s, 1 handshake, peak 635 MB |
+| 128 files of 2 MB | 2.7 s, 129 handshakes, peak 1449 MB | 0.6 s, 3 to 4 handshakes, peak 333 to 406 MB |
+| Parquet scan, 800 MB, 1 thread | 1.2 to 1.4 s, 45 handshakes, peak 606 to 729 MB | 1.3 s, 1 handshake, peak 674 to 758 MB |
+| the same, 16 threads | 0.5 s, 45 handshakes, peak 947 to 1049 MB | 0.45 s, 12 handshakes, peak 884 to 977 MB |
+| the same, each answer 0.2 s late | 1.9 s | 1.8 s |
+
+`upload_buffer_peak_bytes` is 16 MiB as before, and the number of requests is the same in every case. The second per chunk before the
+move was httplib's: it sends `Expect: 100-continue` with a large body and waits up to a second for the reply `100`, which this test
+server does not send. A server that sends it costs one round trip per chunk instead. The library does not ask.
+
+The requests themselves were recorded for 17 statements (reads, listings, search, permissions, versions, changes, small and
+chunked uploads, move, remove, Sheets) and compared decoded: apart from `Expect`, `User-Agent`, `Accept`, `Accept-Encoding`
+and `Connection` they are the same, in number, path, parameters and headers.
