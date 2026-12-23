@@ -393,7 +393,10 @@ def external_access(tools, token, account):
 
 def sign_in(tools):
     """PROVIDER authorization_code with a made-up browser that agrees at once. The refresh token must reach the secret:
-    the second statement asks for no second consent."""
+    the second statement asks for no second consent.
+
+    With ThreadSanitizer, set TSAN_OPTIONS=detect_deadlocks=0: the allocator of DuckDB takes more than 128 locks at a
+    fork, which its deadlock detector cannot count (DuckDB without this extension ends in the same way)."""
     cli, ext, files, tmp = tools
     folder = os.path.join(tmp, "browser")
     os.mkdir(folder)
