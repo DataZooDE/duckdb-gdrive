@@ -59,14 +59,15 @@ def _files_named(drive, name: str) -> list[dict]:
 
 
 def _copy_measured(duckdb_cli, secret_sql: str, uri: str, rows: int) -> tuple[dict, int]:
+    version = subprocess.run([str(duckdb_cli), "-version"], capture_output=True, text=True, check=True).stdout
+    async_off = "" if version.startswith("v1.") else "SET async_threads = 0;"  # new in 2.0
     code, out, rss = _run_measured(duckdb_cli, f"""{secret_sql}
         -- DuckDB 2.0's async COPY writer queues output faster than an upload
         -- drains it, so with async I/O on, peak RSS grows with the file
         -- whatever this extension does (README: "Memory on DuckDB 2.0").
         -- async_threads = 0 is the documented workaround and isolates what
         -- this test is about: the extension holds one chunk, not the file.
-        -- (2.0 only: e2e runs the bundled shell, which is 2.0.1.)
-        SET async_threads = 0;
+        {async_off}
         SET threads = 4;
         CALL gdrive_reset_stats();
         COPY (SELECT i, repeat('x', 100) AS pad FROM range({rows}) t(i)) TO '{uri}' (HEADER);
