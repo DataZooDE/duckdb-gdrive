@@ -800,7 +800,8 @@ outlives its access token (about an hour) gets a fresh one, and a `401` is
 answered with one new token and one retry. Tokens are cached and minted under
 a per-credential lock, so handles and threads share one token rather than each
 minting their own. A refresh that fails (a revoked refresh token) reports the
-error and is not retried against Google's token endpoint for 30 seconds.
+error and is not retried against Google's token endpoint for 30 seconds. A
+token endpoint that cannot be reached is tried up to five times before that.
 `gdrive_stats()` counts both (`auth_refresh`, `token_request`).
 
 This is the right provider when consent happened on a *different* machine --
@@ -860,7 +861,7 @@ than opening nothing and timing out. `REDIRECT_PORT` (default `8020`) changes
 the loopback port if that one is taken; on a web client it has to match what
 you registered.
 
-`authorization_code` secrets cannot be used for an `ATTACH`ed database file:
+On DuckDB 1.5, `authorization_code` secrets cannot be used for an `ATTACH`ed database file:
 refreshing them writes to the session, which the database-level opener
 DuckDB uses for attached files does not have. Such an ATTACH fails with an
 error that says so.
@@ -931,8 +932,9 @@ and nothing registered that is not here.
 SELECT name, value FROM duckdb_settings() WHERE name LIKE 'gdrive%';
 ```
 
-An `ATTACH`ed database file sees only **global** settings, so a `gdrive_*`
-setting made with a plain `SET` does not apply to it -- use `SET GLOBAL`.
+On DuckDB 1.5, an `ATTACH`ed database file sees only **global** settings, so a
+`gdrive_*` setting made with a plain `SET` does not apply to it -- use
+`SET GLOBAL`. DuckDB 2.0 takes the settings of the session that attaches it.
 
 ## Diagnostics
 
@@ -950,8 +952,29 @@ refresh, at most one per call), `token_request` (token mint attempts) and
 `generate_ids` (the id reservations that make creates retry-safe: one per
 created file, or one per new subtree). Reset, run one query, read it: that is
 what that query cost. Every call is retried with jittered exponential backoff
-on dropped connections, 5xx and rate limits -- writes included, because every
-write the extension sends is safe to repeat (see above).
+on dropped connections, 5xx and rate limits -- writes included, because they
+are safe to repeat (see above). The two that are not, an `APPEND` to a Sheet
+and the creation of one, are retried only when Google cannot have acted on
+them. A wait that Google asks for is kept to at most 60 seconds, and applies
+to all requests of that login to that host.
+
+DuckDB's HTTP log has one entry per attempt, without headers and without the
+values in the address:
+
+```sql
+CALL enable_logging('HTTP', storage = 'memory');
+SELECT * FROM 'gdrive://exports/a.csv';
+SELECT * FROM duckdb_logs_parsed('HTTP');
+```
+
+Ctrl-C ends a read, or a pause before a retry, at once. A write that is on its
+way is waited for, so that you know whether it happened; an interrupted upload
+is cancelled at Google and publishes nothing. What must be finished once it has
+begun, such as replacing a file, is finished, and an interrupted write into a
+Sheet says how many rows landed. When a `COPY` into several files fails or is
+interrupted, DuckDB 2.0 removes the files it had already finished; DuckDB 1.5
+leaves them. If Google does not answer meanwhile, all this ends after 30
+seconds.
 
 Two environment variables, both **off** unless set. Neither is a DuckDB
 setting: they are read once at first use, so a flag cannot flip underneath a
@@ -1039,8 +1062,9 @@ discovered later.
   provoked against the real API; rate limits (403/429) only against captured
   Drive response bodies, because exhausting real quota degrades Drive for
   everyone on that account.
-- **`ATTACH` of a DuckDB database file is read-only** and uses global settings
-  only. Writable attachment is impossible: Drive has neither atomic renames nor
+- **`ATTACH` of a DuckDB database file is read-only** (for its settings see
+  above). Every connection reads it, so Ctrl-C ends a scan of it only between two
+  requests. Writable attachment is impossible: Drive has neither atomic renames nor
   byte-offset writes.
 - **Native Sheets and Docs are re-exported per open**, and a Sheet *exported*
   through `read_csv` gives its first tab only -- `read_sheet_range` reads any
@@ -1048,9 +1072,10 @@ discovered later.
 - **A `sheet_range` write larger than one request is not atomic.** About 2 MB
   of cell data per `batchUpdate`; a larger write is split, and a failure
   part-way leaves the range partially written (re-run with `OVERWRITE`). An
-  `APPEND` is never retried automatically, because a repeated append appends
-  twice. There is no keyed upsert (yet). Creating a missing Sheet is sent once,
-  never retried (Drive cannot reserve an id for it); two writers creating the
+  `APPEND` that Google may have received is never retried automatically, because
+  a repeated append appends twice. There is no keyed upsert (yet). Creating a missing Sheet is not
+  retried either once Google may have received it (Drive cannot reserve an id for
+  it); two writers creating the
   same new Sheet at once can make two.
 - **Search and the changes feed lag** writes, by seconds to minutes.
 
@@ -1081,7 +1106,10 @@ Being direct, because the alternatives are often better:
 
 ## Network and privacy
 
-Your data goes only between DuckDB and Google:
+Your data goes only between DuckDB and Google. `SET enable_external_access =
+false` blocks all of it, except paths you allow with `allowed_directories` or
+`allowed_paths` (`search_gdrive` and `gdrive_drives` name no path and are always
+blocked). Proxy settings are not used, and redirects are not followed.
 
 | what | where | opt out |
 |---|---|---|

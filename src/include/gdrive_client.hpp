@@ -16,7 +16,7 @@ namespace gdrive {
 
 // ---------------------------------------------------------------------------
 // The Drive API v3 transport. DuckDB-coupled (it uses DuckDB's vendored
-// httplib), so everything here is exercised by LIVE tests against real Google
+// datazoo::http), so everything here is exercised by LIVE tests against real Google
 // Drive -- there is no fake and no replay (decision D-1).
 //
 // Kept behind a narrow interface so the filesystem, resolver and uploader all
@@ -124,6 +124,9 @@ struct DriveResponse {
 	//! 5xx) and was re-sent, so it may have been applied. What makes a later
 	//! 409 fileIdInUse "ours" (InterpretCreateReply).
 	bool had_ambiguous_attempt = false;
+	//! Some attempt, the last one included, may have been applied. False after
+	//! !ok: Drive did nothing.
+	bool may_have_landed = false;
 };
 
 class GDriveClient {
@@ -247,6 +250,11 @@ public:
 	//! reconcile-by-id when every attempt went unanswered.
 	virtual DriveResponse Move(const std::string &file_id, const std::string &new_parent_id,
 	                           const std::string &new_name, const std::string &old_parent_id) = 0;
+
+	//! Before the first of several requests that leave a mess if only some are
+	//! sent. Throws if the query is stopped by now; from then on this client goes
+	//! on without regard to that (GDriveQuery::ToTheEnd).
+	virtual void FinishWhatBegins() = 0;
 
 	virtual const DriveCallStats &Stats() const = 0;
 	virtual void ResetStats() = 0;

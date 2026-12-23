@@ -137,6 +137,8 @@ void UploadHandleContents(GDriveClient &client, GDriveFileHandleImpl &handle) {
 		// The final chunk carries the total; its 200/201 IS the publish, and
 		// its body the file's metadata. A lost reply is recovered inside
 		// UploadChunk by asking the session, which then answers 200 + file.
+		handle.auth_context.query.Check();
+		handle.auth_context.query.Publishes(handle.path);
 		resp = client.UploadChunk(handle.upload_session, buf, /*final=*/true);
 		const auto outcome =
 		    resp.ok || handle.reserved_id.empty()
@@ -180,6 +182,8 @@ void UploadHandleContents(GDriveClient &client, GDriveFileHandleImpl &handle) {
 		// If the reservation fails the create is REFUSED (ReserveFileIds): an
 		// unreserved create cannot be retried, and used to be sent anyway.
 		const std::string reserved_id = CreateIdFor(client, handle);
+		handle.auth_context.query.Check();
+		handle.auth_context.query.Publishes(handle.path);
 		resp = client.Upload(handle.meta.id, handle.write_parent_id, handle.write_name, "application/octet-stream",
 		                     buf.Pending(), reserved_id);
 		if (!resp.ok) {

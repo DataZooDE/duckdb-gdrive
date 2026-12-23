@@ -186,6 +186,8 @@ void MutateMoveFile(GDriveClient &client, GDrivePathCache &cache, const GDriveAu
 		RefuseReplacing(existing, target_uri.ToString());
 	}
 
+	// An interrupted query must not leave two files with one name behind.
+	client.FinishWhatBegins();
 	auto resp = client.Move(source_meta.id, new_parent_id, new_name, old_parent_id);
 	if (!resp.ok && (resp.http_status == 0 || resp.http_status >= 500)) {
 		// The move is retried (it sets absolute state), so reaching here means

@@ -7,22 +7,11 @@
 // gdrive_client.cpp: URL encoding, field-mask construction, Range header
 // formatting, and ParseFileMeta/ParseFileList over literal JSON.
 //
-// CMakeLists.txt's PURE_SOURCES list is a fixed, explicit list of files (not
-// a real glob) that we are not allowed to edit to add a new pure translation
-// unit. Rather than duplicating gdrive_client.cpp's pure helpers into a
-// second file, this test includes gdrive_client.cpp directly as a single
-// translation unit -- gdrive_client.cpp has zero #include of duckdb.hpp (see
-// its own file header comment), so this compiles and links here with no
-// DuckDB linkage, using only httplib (header-only, include path already set
-// up for this target), picojson and OpenSSL (both already linked for
-// gdrive_unit_tests).
+// The pure half of gdrive_client.cpp needs no DuckDB header, so this test
+// includes the file itself instead of a copy of its helpers.
 #include <catch2/catch_test_macros.hpp>
 
-// See gdrive_client.cpp's file header comment: duckdb's vendored httplib.hpp
-// needs duckdb linked in (duckdb::InternalException, duckdb_re2::Regex),
-// which this pure-logic Catch2 binary does not do. This macro compiles out
-// the networking section (GDriveClientImpl and everything that includes
-// httplib.hpp), leaving only the pure pieces this file tests.
+// Leaves out GDriveClientImpl, which needs DuckDB linked in.
 #define GDRIVE_CLIENT_PURE_ONLY
 #include "../../src/gdrive_client.cpp"
 

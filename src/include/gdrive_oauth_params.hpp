@@ -11,17 +11,12 @@ namespace gdrive {
 //
 // PURE: builds the configuration values and nothing else. The flow itself --
 // PKCE, the loopback server, the browser launch, the code exchange -- is
-// datazoo-oauth2's, and is provider-agnostic by design (REQ-A-03). This is
+// datazoo-http's, and is provider-agnostic by design (REQ-A-03). This is
 // the file that knows Google exists.
 //
-// Two traps are encoded here rather than left to a call site to remember,
-// both documented in datazoo-oauth2's docs/EXTRACTION_NOTES.md:
+// Two traps are encoded here rather than left to a call site to remember:
 //
-//   1. The endpoint URLs must ALWAYS be set explicitly. OAuth2Config's
-//      GetAuthorizationUrl()/GetTokenUrl() fall back to SAP BTP's URL format
-//      when no custom URL is set -- genuine vendor logic left in a shared
-//      type because removing it would have changed behaviour erpl-web's tests
-//      depend on. It never fires for us *provided* we always set our own.
+//   1. The endpoint URLs are always set explicitly; the library has none.
 //
 //   2. access_type=offline and prompt=consent are not optional. Google issues
 //      NO refresh token without both, and a flow that silently yields an
@@ -48,14 +43,11 @@ GoogleOAuthParams BuildGoogleOAuthParams(const std::string &requested_scope);
 
 //! Whether a browser can plausibly be launched, given the display environment.
 //!
-//! datazoo-oauth2's OAuth2Browser does no such check: on Linux it shells out
+//! datazoo-http's OAuth2Browser does no such check: on Linux it shells out
 //! to xdg-open and hopes. On a headless host that either fails obscurely or
-//! blocks until the callback handler's timeout, and "my query hung for two
+//! blocks until the listener's timeout, and "my query hung for two
 //! minutes and then said 'timed out waiting for authorization'" is a bad way
 //! to learn that the machine has no browser.
-//!
-//! The check is deliberately here rather than in the shared library, whose
-//! behaviour erpl-web depends on.
 //!
 //! Parameters rather than getenv() so this stays pure and testable. On macOS
 //! and Windows a browser is always assumed available -- `open` and

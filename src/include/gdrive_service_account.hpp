@@ -85,5 +85,11 @@ AssertionParts BuildAssertionParts(const ServiceAccountKey &key,
 //! and it deserves its own test.
 std::string Base64UrlEncode(const std::string &data);
 
+//! The assertion, signed with the account's key: valid for an hour. Empty when
+//! it cannot be made, with the reason in `error` (never key material).
+//! gdrive_service_account_duckdb.cpp, because it needs OpenSSL.
+std::string SignedAssertion(const ServiceAccountKey &key, const std::string &scope, int64_t now_unix,
+                            std::string &error);
+
 } // namespace gdrive
 } // namespace duckdb

@@ -12,6 +12,8 @@
 #include "gdrive_rows.hpp"
 #include "gdrive_table_util.hpp"
 
+#include "datazoo/http_duckdb/query.hpp"
+
 #include "duckdb.hpp"
 #include "duckdb/main/client_data.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
@@ -148,6 +150,7 @@ unique_ptr<FunctionData> SearchBind(ClientContext &context, TableFunctionBindInp
 		}
 
 		auto opener = ClientData::Get(context).file_opener.get();
+		datazoo::http::RequireExternalAccess(context, "Google Drive cannot be searched");
 		auto auth = GetAuthContext(opener, GDRIVE_SCHEME);
 		auto client = CreateGDriveClient(auth);
 		// A secret bound to a Shared Drive searches that drive; any other
@@ -211,6 +214,7 @@ unique_ptr<FunctionData> DrivesBind(ClientContext &context, TableFunctionBindInp
 			}
 		}
 		auto opener = ClientData::Get(context).file_opener.get();
+		datazoo::http::RequireExternalAccess(context, "Shared Drives cannot be listed");
 		auto auth = GetAuthContext(opener, GDRIVE_SCHEME);
 		auto client = CreateGDriveClient(auth);
 		auto data = make_uniq<RowsBindData>();

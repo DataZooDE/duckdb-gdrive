@@ -137,9 +137,10 @@ SELECT octet_length(content), content[1:1] FROM read_blob('gdrive://scratch/${SC
 # An error MID-STREAM (chunks already sent) publishes nothing: the failed
 # COPY cancels the session, and Drive never shows a file it did not receive
 # the final chunk for. One thread, so the rows before the error really are
-# written (and chunked) before it is raised. ~16 MB before the error: DuckDB
-# 2.0 writes COPY output through an AsyncFileWriter that buffers several MB,
-# so fewer rows would fail before the first chunk and prove nothing. On 2.0
+# written (and chunked) before it is raised. ~100 MB before the error: DuckDB
+# 2.0 writes COPY output through an AsyncFileWriter that buffers tens of MB,
+# and the error stops requests that have not been sent, so fewer rows would
+# fail before the first chunk and prove nothing. On 2.0
 # the cancel arrives through FileSystem::AbortFileWrite, whose default is
 # Close() -- i.e. PUBLISH -- unless the filesystem overrides it.
 # ---------------------------------------------------------------------------
@@ -147,11 +148,14 @@ statement ok
 SET threads = 1;
 
 statement ok
+SET gdrive_upload_chunk_bytes = 4194304;
+
+statement ok
 CALL gdrive_reset_stats();
 
 statement error
-COPY (SELECT i, CASE WHEN i < 400000 THEN md5(i::VARCHAR) ELSE error('boom mid-stream') END AS h
-      FROM range(410000) t(i))
+COPY (SELECT i, CASE WHEN i < 2500000 THEN md5(i::VARCHAR) ELSE error('boom mid-stream') END AS h
+      FROM range(2600000) t(i))
      TO 'gdrive://scratch/${SCRATCH}/stream/fail.csv' (HEADER);
 ----
 boom mid-stream
@@ -176,8 +180,8 @@ statement ok
 CALL gdrive_reset_stats();
 
 statement error
-COPY (SELECT i, CASE WHEN i < 400000 THEN md5(i::VARCHAR) ELSE error('boom again') END AS h
-      FROM range(410000) t(i))
+COPY (SELECT i, CASE WHEN i < 2500000 THEN md5(i::VARCHAR) ELSE error('boom again') END AS h
+      FROM range(2600000) t(i))
      TO 'gdrive://scratch/${SCRATCH}/stream/s.csv' (HEADER);
 ----
 boom again
@@ -190,6 +194,9 @@ true	1
 
 statement ok
 RESET threads;
+
+statement ok
+SET gdrive_upload_chunk_bytes = 262144;
 
 query I
 SELECT count(*) FROM read_csv('gdrive://scratch/${SCRATCH}/stream/s.csv');

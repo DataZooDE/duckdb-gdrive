@@ -219,6 +219,9 @@ CREATE SECRET gdrive_sa (
 
 ### 5.4 `datazoo-oauth2` — the shared library (REQ-A-01/02)
 
+> **Superseded 2026-12.** The library is `datazoo-http` now and sends all requests of this extension, not only the login;
+> the classes named below are its old ones and no longer built here. See `docs/design/datazoo-http-move.md`.
+
 The reusable code is **extracted into a standalone library that both
 extensions consume**. Vendoring a copy is rejected: it is the cheapest option
 on day one and the most expensive by month six, because it silently creates a

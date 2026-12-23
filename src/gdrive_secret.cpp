@@ -8,10 +8,7 @@
 //   PROVIDER service_account  -- unattended server-to-server auth via a
 //                                 service-account JSON key (KEY_FILE).
 //
-// `authorization_code` (the interactive browser flow) is NOT registered here.
-// It needs datazoo-oauth2's OAuth2Flow/OAuth2Server/OAuth2Browser, which is
-// not yet wired into this repo's CMake (plan D-2) -- see the report handed
-// back with this slice for exactly what that provider still needs.
+//   PROVIDER authorization_code -- the interactive browser flow, on first use.
 //
 // REQ-NF-03 (redaction): every field that can carry secret material --
 // access_token, refresh_token, client_secret -- is added to `redact_keys`,

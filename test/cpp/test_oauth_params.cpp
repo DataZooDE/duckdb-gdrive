@@ -1,7 +1,7 @@
 // C-2 -- the Google-specific half of the authorization-code flow.
 //
 // Pure configuration construction, so it is Catch2's. The flow that consumes
-// these values lives in datazoo-oauth2 and has its own tests; what is asserted
+// these values lives in datazoo-http and has its own tests; what is asserted
 // here is only the part that knows Google exists.
 #include "gdrive_oauth_params.hpp"
 #include "gdrive_service_account.hpp"
@@ -21,10 +21,7 @@ TEST_CASE("Google requires access_type=offline and prompt=consent for a refresh 
 }
 
 TEST_CASE("the endpoints are always set explicitly, never left to defaults", "[oauth]") {
-	// OAuth2Config::GetAuthorizationUrl()/GetTokenUrl() default to SAP BTP's
-	// URL shape when no custom URL is set (datazoo-oauth2
-	// docs/EXTRACTION_NOTES.md). Leaving either empty would silently send a
-	// Google consent request to a SAP-shaped hostname.
+	// The library has no endpoints of its own; an empty one is refused there.
 	auto params = BuildGoogleOAuthParams("");
 
 	REQUIRE(params.auth_url == "https://accounts.google.com/o/oauth2/v2/auth");
@@ -48,7 +45,7 @@ TEST_CASE("an explicit scope is passed through unchanged", "[oauth]") {
 // ---------------------------------------------------------------------------
 // C-5 -- headless hosts must fail fast, not hang.
 //
-// datazoo-oauth2's OAuth2Browser shells out to xdg-open without checking
+// datazoo-http's OAuth2Browser shells out to xdg-open without checking
 // whether a display exists. On a headless box that blocks until the callback
 // timeout, so the user waits minutes to be told "timed out waiting for
 // authorization" -- which sounds like they were too slow, not like the

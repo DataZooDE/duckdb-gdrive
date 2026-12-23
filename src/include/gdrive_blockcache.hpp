@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <future>
@@ -51,11 +52,25 @@ public:
 	//! The block containing `block_index`, fetching it if absent. `fetch` runs
 	//! at most once per block no matter how many threads ask concurrently; if
 	//! it throws, nothing is cached and every waiter sees the exception.
+	//!
+	//! `check` throws if the caller's query is to stop. The threads that wait may
+	//! belong to other queries: they are not stopped with the one that fetches,
+	//! and one of them fetches instead.
 	std::shared_ptr<const std::string> GetBlock(const std::string &key, uint64_t block_index, uint64_t block_size,
-	                                            uint64_t file_size, const Fetch &fetch);
+	                                            uint64_t file_size, const Fetch &fetch,
+	                                            const std::function<void()> &check = [] {});
 	void SetCapacity(uint64_t bytes);
 	void Clear();
 	uint64_t BytesCached();
+
+	//! Waits for another thread's result, for as long as `check` does not throw.
+	template <class T>
+	static T Await(const std::shared_future<T> &future, const std::function<void()> &check) {
+		while (future.wait_for(std::chrono::milliseconds(20)) != std::future_status::ready) {
+			check();
+		}
+		return future.get();
+	}
 
 private:
 	std::mutex lock;

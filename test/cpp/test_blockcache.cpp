@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <future>
 #include <cstdint>
 #include <mutex>
 #include <stdexcept>
@@ -147,4 +148,57 @@ TEST_CASE("GDriveBlockCache: a fetch that outlives Clear() accounts only to itse
 	cv.notify_all();
 	a.join();
 	REQUIRE(cache.BytesCached() == 10);
+}
+
+TEST_CASE("GDriveBlockCache: a query that is stopped while it fetches does not stop the one that waits",
+          "[blockcache][concurrency]") {
+	// One FileSystem serves every connection, so the waiting thread may work for
+	// another query.
+	struct Stopped {};
+	GDriveBlockCache cache;
+	cache.SetCapacity(1024);
+	std::promise<void> started, stop;
+	std::atomic<bool> a_stopped {false};
+	std::thread a([&] {
+		auto fetch = [&](uint64_t, uint64_t, std::string &) {
+			started.set_value();
+			stop.get_future().wait();
+			a_stopped = true;
+			throw Stopped();
+		};
+		REQUIRE_THROWS_AS(cache.GetBlock("id|rev", 0, 10, kFile.size(), fetch, [&] {
+			if (a_stopped) {
+				throw Stopped();
+			}
+		}), Stopped);
+	});
+	started.get_future().wait();
+	std::atomic<int> fetches {0};
+	auto b = std::async(std::launch::async,
+	                    [&] { return *cache.GetBlock("id|rev", 0, 10, kFile.size(), Counting(fetches)); });
+	std::this_thread::sleep_for(std::chrono::milliseconds(50)); // b waits for a
+	stop.set_value();
+	a.join();
+	REQUIRE(b.get() == kFile.substr(0, 10));
+	REQUIRE(fetches == 1);
+}
+
+TEST_CASE("GDriveBlockCache: a query that waits for another one's fetch can be stopped", "[blockcache][concurrency]") {
+	struct Stopped {};
+	GDriveBlockCache cache;
+	cache.SetCapacity(1024);
+	std::promise<void> started, go_on;
+	std::thread a([&] {
+		cache.GetBlock("id|rev", 0, 10, kFile.size(), [&](uint64_t start, uint64_t len, std::string &out) {
+			started.set_value();
+			go_on.get_future().wait();
+			out = kFile.substr(start, len);
+		});
+	});
+	started.get_future().wait();
+	std::atomic<int> fetches {0};
+	CHECK_THROWS_AS(cache.GetBlock("id|rev", 0, 10, kFile.size(), Counting(fetches), [] { throw Stopped(); }), Stopped);
+	go_on.set_value();
+	a.join();
+	REQUIRE(fetches == 0);
 }

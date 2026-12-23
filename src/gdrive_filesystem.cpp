@@ -6,6 +6,8 @@
 #include "gdrive_glob.hpp"
 #include "gdrive_weburl.hpp"
 
+#include "datazoo/http_duckdb/query.hpp"
+
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -122,8 +124,18 @@ std::string GetStringSetting(optional_ptr<FileOpener> opener, const std::string 
 }
 
 // Secrets and settings resolve through the opener, which works for a client
-// connection AND for the database-level opener DuckDB uses when it opens an
+// connection AND for the database-level opener DuckDB 1.5 uses when it opens an
 // ATTACHed database file (which has no ClientContext).
+//! DuckDB asks this for what goes through its file system (enable_external_access,
+//! allowed_directories, allowed_paths); the functions of this extension that
+//! take a path do not go through it.
+void RequireAccess(optional_ptr<FileOpener> opener, const std::string &path) {
+	auto context = FileOpener::TryGetClientContext(opener);
+	if (context) {
+		datazoo::http::RequireFileAccess(*context, path);
+	}
+}
+
 optional_ptr<FileOpener> RequireOpener(optional_ptr<FileOpener> opener, const std::string &context) {
 	if (!FileOpener::TryGetSecretManager(opener)) {
 		throw IOException("gdrive: no database context available to resolve '%s'", context);
@@ -523,7 +535,7 @@ bool TryResolvePath(GDrivePathCache &cache, GDriveClient &client, const GDriveAu
 			                                 // trashed content without a word.
 			                                 return !fresh.trashed;
 		                                 },
-		                                 out);
+		                                 out, [&] { auth.query.Check(); });
 	}
 
 	std::string parent_id = RootFolderFor(auth);
@@ -926,6 +938,7 @@ unique_ptr<FileHandle> GDriveFileSystem::OpenFile(const string &path_in, FileOpe
 		placeholder.id = existing_id;
 		placeholder.name = name;
 		auto handle = make_uniq<GDriveFileHandleImpl>(*this, path, flags, placeholder, auth);
+		handle->auth_context.query = GDriveQuery(opener, flags);
 		handle->is_write = true;
 		handle->write_parent_id = parent_id;
 		handle->write_name = name;
@@ -1025,7 +1038,7 @@ unique_ptr<FileHandle> GDriveFileSystem::OpenFile(const string &path_in, FileOpe
 			}
 			// Trashed since the path was cached: as dead as a deleted id.
 			return !fresh.trashed;
-		}, refreshed);
+		}, refreshed, [&] { auth.query.Check(); });
 
 		if (found) {
 			meta = refreshed;
@@ -1096,6 +1109,7 @@ unique_ptr<FileHandle> GDriveFileSystem::OpenFile(const string &path_in, FileOpe
 	}
 
 	auto handle = make_uniq<GDriveFileHandleImpl>(*this, path, flags, meta, auth);
+	handle->auth_context.query = GDriveQuery(opener, flags);
 	handle->version = parsed.uri.version;
 	handle->block_size = static_cast<idx_t>(GetUBigIntSetting(opener, "gdrive_block_size_bytes", 16ULL * 1024 * 1024));
 	blocks.SetCapacity(static_cast<idx_t>(GetUBigIntSetting(opener, "gdrive_block_cache_bytes", 256ULL * 1024 * 1024)));
@@ -1318,7 +1332,8 @@ void GDriveFileSystem::ReadViaBlockCache(GDriveFileHandle &base, void *buffer, i
 				    } else {
 					    out = std::move(r.body);
 				    }
-			    });
+			    },
+			    [&] { h.auth_context.query.Check(); });
 			idx_t within = pos - block_start;
 			if (within >= block->size()) {
 				throw IOException("gdrive: short read on '%s': block %llu ended at %llu, wanted offset %llu", h.path,
@@ -1651,20 +1666,28 @@ bool GDriveFileSystem::TryRemoveFile(const string &filename, optional_ptr<FileOp
 	// on a later failure, named in the error, so a re-run writes into it (user
 	// decision 2026-11-13). Either way no cleanup removes a native file.
 	// Removing one on purpose stays possible through RemoveFile / remove_file().
-	if (FileExists(filename, opener)) {
-		auto context = RequireOpener(opener, filename);
-		const string path = ToGDrivePath(filename);
-		auto parsed = ParseGDriveUri(path);
-		auto auth = GetAuthContext(context, path);
-		auto client = CreateGDriveClient(auth);
-		DriveFileMeta meta;
-		if (parsed.ok && TryResolvePath(cache, *client, auth, parsed.uri, meta) && meta.IsNativeGoogleFormat()) {
-			return false;
-		}
-		RemoveFile(filename, opener);
-		return true;
+	auto context = RequireOpener(opener, filename);
+	const string path = ToGDrivePath(filename);
+	auto parsed = ParseGDriveUri(path);
+	if (!parsed.ok || !HasAnyGDriveSecret(context)) {
+		return false;
 	}
-	return false;
+	// The query that failed is marked as interrupted by then. DuckDB also asks
+	// for files that never got as far as Drive: those cost no request, so that
+	// Ctrl-C ends an upload at once even if Google is silent.
+	const GDriveQuery query(context);
+	if (query.Stopped() && !query.Published(path)) {
+		return false;
+	}
+	auto auth = GetAuthContext(context, path, query.ToTheEnd());
+	auto client = CreateGDriveClient(auth);
+	DriveFileMeta meta;
+	if (!TryResolvePath(cache, *client, auth, parsed.uri, meta) || meta.IsFolder() || meta.IsNativeGoogleFormat()) {
+		return false;
+	}
+	RefuseVersion(parsed.uri, "remove");
+	MutateRemoveFile(*client, cache, auth, parsed.uri, GetBoolSetting(opener, "gdrive_permanent_delete", false));
+	return true;
 }
 
 vector<OpenFileInfo> GDriveFileSystem::Glob(const string &path, FileOpener *opener) {
@@ -2012,6 +2035,7 @@ std::vector<GDriveItem> GDriveFileSystem::ResolveItems(const string &path_in, op
 		                            "them)",
 		                            path);
 	}
+	RequireAccess(opener, path);
 	std::vector<GDriveItem> items;
 	const bool literal = parsed.uri.kind == GDriveUriKind::FILE_ID || !HasGlobMetacharacters(path);
 	if (!literal) {
@@ -2115,6 +2139,7 @@ bool GDriveFileSystem::TryResolveLiteral(const string &path_in, optional_ptr<Fil
 	if (!parsed.ok) {
 		throw InvalidInputException("gdrive: %s", parsed.error);
 	}
+	RequireAccess(opener, path);
 	auto context = RequireOpener(opener, path);
 	if (!HasAnyGDriveSecret(context)) {
 		throw IOException("gdrive: no gdrive secret configured for '%s' -- %s", path, kNoSecretAdvice);
@@ -2160,6 +2185,7 @@ GDriveNativeCreate GDriveFileSystem::CreateNativeFile(const string &path, option
 	char nonce[33];
 	snprintf(nonce, sizeof(nonce), "%016llx%016llx", static_cast<unsigned long long>(gen()),
 	         static_cast<unsigned long long>(gen()));
+	client->FinishWhatBegins(); // the Sheet has no reserved id, so only the answer says that it is there
 	auto resp = client->CreateNative(target.parent_id, target.name, mime_type, nonce);
 	if (!resp.ok) {
 		ThrowGDriveError(resp.error, path);

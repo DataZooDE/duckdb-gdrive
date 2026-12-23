@@ -658,11 +658,23 @@ int64_t NewSheetId(const std::vector<SheetProperties> &tabs) {
 }
 
 std::string PartialWriteMessage(const Spreadsheet &s, int64_t done, int64_t total, const std::string &cause) {
-	return StringUtil::Format("gdrive: %s was partially written: %lld of %lld rows landed before a request failed "
+	return StringUtil::Format("gdrive: %s was partially written: %lld of %lld rows landed before it ended "
 	                          "(a write larger than one request is split and is not atomic). Re-run the COPY with "
 	                          "OVERWRITE to replace the range as a whole. Cause: %s",
 	                          What(s), static_cast<long long>(std::max<int64_t>(done, 0)), static_cast<long long>(total), cause);
 }
+
+//! Why the query is to stop; empty if it is not.
+std::string StopReason(const Spreadsheet &s) {
+	try {
+		s.auth.query.Check();
+	} catch (const std::exception &e) {
+		return ErrorData(e).RawMessage();
+	}
+	return std::string();
+}
+
+constexpr const char *kLastPartUnknown = "Interrupted, and Google did not answer the last request, so more may have landed";
 
 //! BLOCK and OVERWRITE: everything a write needs -- a new tab, a larger grid,
 //! the OVERWRITE clear, the cells and the date formats -- as batchUpdate
@@ -727,7 +739,17 @@ void WriteBlock(GDriveClient &client, const SheetWriteBindData &bind, SheetWrite
 	}
 	const int64_t first_data = g.header_row ? 1 : 0;
 	int64_t written = 0;
+	auto partial = [&](const std::string &cause) {
+		return IOException(PartialWriteMessage(g.sheet, written - first_data, rows - first_data, cause));
+	};
+	// A stopped query ends between two requests: rows that were sent are waited
+	// for, because the user must know what landed.
+	client.FinishWhatBegins();
 	for (size_t k = 0; k < chunks.size(); k++) {
+		const auto stopped = k == 0 ? std::string() : StopReason(g.sheet);
+		if (!stopped.empty()) {
+			throw partial(stopped);
+		}
 		std::vector<std::string> requests;
 		if (k == 0) {
 			requests = structure;
@@ -755,14 +777,18 @@ void WriteBlock(GDriveClient &client, const SheetWriteBindData &bind, SheetWrite
 		// A new Sheet's batches are repeatable too: renaming tab 0, setting its
 		// grid and writing cells all set absolute state.
 		const bool retry = fresh || (overwrite && !(creating && k == 0));
-		auto resp = client.HostRequest(kSheetsHost, "POST", SpreadsheetPath(g.sheet) + ":batchUpdate",
-		                               SheetBatchUpdateBody(requests), &DriveCallStats::sheets_update, retry);
+		DriveResponse resp;
+		try {
+			resp = client.HostRequest(kSheetsHost, "POST", SpreadsheetPath(g.sheet) + ":batchUpdate",
+			                          SheetBatchUpdateBody(requests), &DriveCallStats::sheets_update, retry);
+		} catch (const InterruptException &) {
+			throw partial(kLastPartUnknown);
+		}
 		if (!resp.ok) {
 			if (k == 0) {
 				ThrowGDriveError(resp.error, What(g.sheet));
 			}
-			throw IOException(PartialWriteMessage(g.sheet, written - first_data, rows - first_data,
-			                                      FormatUserMessage(resp.error, What(g.sheet))));
+			throw partial(FormatUserMessage(resp.error, What(g.sheet)));
 		}
 		written += static_cast<int64_t>(end - begin);
 		g.batches_done++;
@@ -772,6 +798,7 @@ void WriteBlock(GDriveClient &client, const SheetWriteBindData &bind, SheetWrite
 //! APPEND: values.append (RAW) below the data the anchor's table holds, one
 //! call per chunk, then the date formats on the rows it reports writing.
 void WriteAppend(GDriveClient &client, const SheetWriteBindData &bind, SheetWriteGlobalState &g) {
+	client.FinishWhatBegins(); // as in WriteBlock
 	int64_t sheet_id;
 	if (!g.tab) {
 		sheet_id = NewSheetId(g.tabs);
@@ -804,7 +831,12 @@ void WriteAppend(GDriveClient &client, const SheetWriteBindData &bind, SheetWrit
 	const int64_t total = static_cast<int64_t>(g.rows.size()) - first_data;
 	std::vector<std::string> formats;
 	int64_t written = 0;
+	std::string ended; //!< why not all rows were sent
 	for (auto &chunk : SplitByByteBudget(RowSizes(g.rows), kSheetsRequestBudgetBytes)) {
+		ended = written == 0 ? std::string() : StopReason(g.sheet);
+		if (!ended.empty()) {
+			break;
+		}
 		std::string body = "{\"majorDimension\":\"ROWS\",\"values\":[";
 		for (size_t i = chunk.first; i < chunk.second; i++) {
 			if (i > chunk.first) {
@@ -814,13 +846,18 @@ void WriteAppend(GDriveClient &client, const SheetWriteBindData &bind, SheetWrit
 		}
 		body += "]}";
 		// Never retried: a repeated append appends twice.
-		auto resp = client.HostRequest(kSheetsHost, "POST", path, body, &DriveCallStats::sheets_append, false);
+		DriveResponse resp;
+		try {
+			resp = client.HostRequest(kSheetsHost, "POST", path, body, &DriveCallStats::sheets_append, false);
+		} catch (const InterruptException &) {
+			throw IOException(PartialWriteMessage(g.sheet, written - first_data, total, kLastPartUnknown));
+		}
 		if (!resp.ok) {
 			if (written == 0) {
 				ThrowGDriveError(resp.error, What(g.sheet));
 			}
-			throw IOException(PartialWriteMessage(g.sheet, written - first_data, total,
-			                                      FormatUserMessage(resp.error, What(g.sheet))));
+			ended = FormatUserMessage(resp.error, What(g.sheet));
+			break;
 		}
 		SheetRange landed;
 		std::string error;
@@ -843,13 +880,21 @@ void WriteAppend(GDriveClient &client, const SheetWriteBindData &bind, SheetWrit
 	}
 	if (!formats.empty()) {
 		// Setting a format is repeatable: retried like a read.
-		auto resp = client.HostRequest(kSheetsHost, "POST", SpreadsheetPath(g.sheet) + ":batchUpdate",
-		                               SheetBatchUpdateBody(formats), &DriveCallStats::sheets_update, true);
-		if (!resp.ok) {
+		DriveResponse resp;
+		try {
+			resp = client.HostRequest(kSheetsHost, "POST", SpreadsheetPath(g.sheet) + ":batchUpdate",
+			                          SheetBatchUpdateBody(formats), &DriveCallStats::sheets_update, true);
+		} catch (const InterruptException &) {
+			ended = ended.empty() ? "Interrupted while the date columns were given a date format" : ended;
+		}
+		if (!resp.ok && ended.empty()) {
 			throw IOException("gdrive: the rows were appended to %s, but giving the date columns a date format "
 			                  "failed, so they show as serial numbers: %s",
 			                  What(g.sheet), FormatUserMessage(resp.error, What(g.sheet)));
 		}
+	}
+	if (!ended.empty()) {
+		throw IOException(PartialWriteMessage(g.sheet, written - first_data, total, ended));
 	}
 }
 
