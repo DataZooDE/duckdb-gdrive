@@ -246,6 +246,8 @@ jobs:
           duckdb -noheader -list -c "SELECT version();"
       - name: Shipped artifact loads in a stock duckdb
         run: make smoke_loadable
+      - name: A broken TLS connection does not end DuckDB
+        run: make broken_tls
       # The README is part of the product: BRD criterion 1 is "clean install,
       # README only". Documentation drift is a defect a reader hits before
       # any test does.

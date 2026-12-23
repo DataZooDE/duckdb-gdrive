@@ -25,6 +25,7 @@
 #include "duckdb/common/exception.hpp"
 
 #include "httplib.hpp"
+#include "gdrive_sigpipe.hpp"
 
 #include <jwt-cpp/traits/kazuho-picojson/defaults.h>
 
@@ -244,7 +245,9 @@ MintedToken MintServiceAccountToken(const ServiceAccountKey &key, const std::str
 
 	std::string body = "grant_type=" + UrlEncodeFormValue(JWT_BEARER_GRANT) + "&assertion=" + UrlEncodeFormValue(assertion);
 
+	HoldSigpipe hold;
 	duckdb_httplib_openssl::Client client(scheme_host_port);
+	NoSigpipeSocket(client);
 	client.set_connection_timeout(30);
 	client.set_read_timeout(30);
 	client.set_write_timeout(30);

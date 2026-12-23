@@ -349,6 +349,7 @@ bool ParseFileList(const std::string &json_body, std::vector<DriveFileMeta> &out
 
 #define CPPHTTPLIB_OPENSSL_SUPPORT
 #include "httplib.hpp"
+#include "gdrive_sigpipe.hpp"
 
 #include <atomic>
 #include <algorithm>
@@ -1120,7 +1121,9 @@ public:
 		const uint64_t t_start = tracing ? trace::NowMicros() : 0;
 		int status = 0;
 		{
+			HoldSigpipe hold;
 			duckdb_httplib_openssl::SSLClient client(kDriveHost, kDrivePort);
+			NoSigpipeSocket(client);
 			client.enable_server_certificate_verification(true);
 			client.set_connection_timeout(std::chrono::seconds(5));
 			client.set_read_timeout(std::chrono::seconds(5));
@@ -1312,10 +1315,13 @@ private:
 		// A handful of hosts at most, so a small list beats a map.
 		struct HostConnection {
 			std::string host;
-			std::unique_ptr<duckdb_httplib_openssl::SSLClient> client;
+			std::unique_ptr<duckdb_httplib_openssl::SSLClient, CloseConnection> client;
 			bool configured = false;
 		};
 		static thread_local std::vector<HostConnection> connections;
+		// For this request, on a connection that may have broken since the last one. CloseConnection holds it back
+		// again when the thread ends and closes them.
+		HoldSigpipe hold;
 		HostConnection *conn = nullptr;
 		for (auto &c : connections) {
 			if (c.host == host) {
@@ -1323,9 +1329,11 @@ private:
 			}
 		}
 		if (!conn) {
-			connections.push_back(HostConnection {host, std::unique_ptr<duckdb_httplib_openssl::SSLClient>(
-			                                                new duckdb_httplib_openssl::SSLClient(host, kDrivePort)),
-			                                      false});
+			connections.push_back(
+			    HostConnection {host,
+			                    std::unique_ptr<duckdb_httplib_openssl::SSLClient, CloseConnection>(
+			                        new duckdb_httplib_openssl::SSLClient(host, kDrivePort)),
+			                    false});
 			conn = &connections.back();
 		}
 		auto &client = *conn->client;
@@ -1340,6 +1348,7 @@ private:
 			client.set_read_timeout(std::chrono::seconds(60));
 			client.set_write_timeout(std::chrono::seconds(60));
 			client.set_keep_alive(true);
+			NoSigpipeSocket(client);
 			configured = true;
 		}
 

@@ -190,6 +190,12 @@ check_plugin_version:
 smoke_loadable: release
 	@./scripts/smoke_loadable.sh
 
+# A connection that breaks under TLS must be an error, not the end of DuckDB.
+# Offline: a stock CLI, the shipped artifact and a loopback peer (Linux).
+.PHONY: broken_tls
+broken_tls: release
+	@./scripts/test_broken_tls.py
+
 # ---------------------------------------------------------------------------
 # Borrow DuckLake's own test suite and point its DATA PATH at gdrive://.
 # Differential: only tests that pass locally and fail on Drive are findings.

@@ -74,6 +74,7 @@
 #include "duckdb/main/secret/secret_manager.hpp"
 
 #include "httplib.hpp"
+#include "gdrive_sigpipe.hpp"
 
 #include <cstdint>
 #include <jwt-cpp/traits/kazuho-picojson/defaults.h>
@@ -486,7 +487,9 @@ RefreshResult RefreshUserToken(const std::string &client_id, const std::string &
 	                    ("&client_secret=" + UrlEncodeFormValue(client_secret)) +
 	                    ("&refresh_token=" + UrlEncodeFormValue(refresh_token));
 
+	HoldSigpipe hold;
 	duckdb_httplib_openssl::Client client(scheme_host_port);
+	NoSigpipeSocket(client);
 	client.set_connection_timeout(30);
 	client.set_read_timeout(30);
 	client.set_write_timeout(30);
@@ -604,7 +607,9 @@ RefreshResult ExchangeExternalAccountToken(const AdcExternalAccount &ext, const 
 	    "&subject_token_type=" + UrlEncodeFormValue(ext.subject_token_type) +
 	    "&subject_token=" + UrlEncodeFormValue(subject_token);
 
+	HoldSigpipe hold; // both hops
 	duckdb_httplib_openssl::Client sts(sts_host);
+	NoSigpipeSocket(sts);
 	sts.set_connection_timeout(30);
 	sts.set_read_timeout(30);
 	sts.set_write_timeout(30);
@@ -652,6 +657,7 @@ RefreshResult ExchangeExternalAccountToken(const AdcExternalAccount &ext, const 
 	const std::string imp_body = picojson::value(imp_body_obj).serialize();
 
 	duckdb_httplib_openssl::Client imp(imp_host);
+	NoSigpipeSocket(imp);
 	imp.set_connection_timeout(30);
 	imp.set_read_timeout(30);
 	imp.set_write_timeout(30);
