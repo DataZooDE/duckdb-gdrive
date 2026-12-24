@@ -14,7 +14,7 @@
 #include "gdrive_vfs_functions.hpp"
 
 #ifndef EMSCRIPTEN
-#include "telemetry.hpp"
+#include "telemetry_duckdb.hpp"
 #endif
 
 #include "duckdb/main/config.hpp"
@@ -56,6 +56,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 #ifndef EMSCRIPTEN
 	// Anonymous usage telemetry -- same key, library and opt-out paths as
 	// ../erpl, ../erpl-web, ../quack-oauth.
+	// Before any event: none is sent while enable_external_access is false.
+	FollowExternalAccess(loader.GetDatabaseInstance());
 	PostHogTelemetry::Instance().SetAPIKey("phc_t3wwRLtpyEmLHYaZCSszG0MqVr74J6wnCrj9D41zk2t");
 	PostHogTelemetry::Instance().SetProduct("gdrive", gdrive::GdriveVersion(), "oss");
 	PostHogTelemetry::Instance().AssociateGroup("deployment", PostHogTelemetry::GetDistinctId());

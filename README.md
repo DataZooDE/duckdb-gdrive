@@ -1122,7 +1122,8 @@ blocked). Proxy settings are not used, and redirects are not followed.
 Access tokens are held in memory only and never appear in an error message.
 Refresh tokens are stored only in a `PERSISTENT` secret, in DuckDB's secret
 directory (see [Authentication](#authentication)). Telemetry never includes
-your data, paths, file names or SQL.
+your data, paths, file names or SQL. With `enable_external_access = false`
+none is sent.
 
 ## How it works
 
