@@ -14,7 +14,7 @@ description: >
   range of a Sheet, writing query results or a forecast into a Sheet, or
   appending rows to one. (The separate gsheets community extension is a
   different product with its own functions.)
-version: 2026.11.22
+version: 2026.12.25
 user-invocable: false
 ---
 
